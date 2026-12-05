@@ -1,0 +1,26 @@
+snpdex is licensed under the MIT License (see LICENSE).
+
+Acknowledgements
+
+snpdex was inspired by OSGenome (https://github.com/mentatpsi/OSGenome) and
+OSGenome2 (https://github.com/mentatpsi/OSGenome2) by Shay Maor and
+contributors. Its raw-data checks follow the chip data guide of OwnGenome
+(https://geiserx.github.io/OwnGenome/chip-data-guide/).
+
+Reference data
+
+snpdex contains no third-party data. It downloads the following to the user's
+machine when asked, and each keeps its own terms:
+
+  ClinVar, National Center for Biotechnology Information (NCBI).
+  https://www.ncbi.nlm.nih.gov/clinvar/
+  Provided without restrictions on use. NCBI asks for attribution:
+  https://www.ncbi.nlm.nih.gov/clinvar/docs/maintenance_use/
+  Landrum MJ et al. ClinVar: improvements to accessing data.
+  Nucleic Acids Res. 2020;48(D1):D835-D844.
+
+  ClinPGx (formerly PharmGKB) clinical annotations.
+  https://www.clinpgx.org/
+  Licensed under Creative Commons Attribution-ShareAlike 4.0 International
+  (https://creativecommons.org/licenses/by-sa/4.0/). ClinPGx data may not be
+  sold. https://www.clinpgx.org/page/dataUsagePolicy

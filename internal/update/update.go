@@ -1,0 +1,314 @@
+// Package update downloads the reference data and loads it into the store.
+package update
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/md5" //nolint:gosec // ClinVar publishes MD5 checksums; this detects corrupt downloads, not tampering
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/frostyslav/snpdex/internal/clinpgx"
+	"github.com/frostyslav/snpdex/internal/clinvar"
+	"github.com/frostyslav/snpdex/internal/store"
+)
+
+// Default download locations. ClinVar's GRCh37 release matches the build of
+// consumer chip files.
+const (
+	DefaultClinVarURL = "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh37/clinvar.vcf.gz"
+	DefaultClinPGxURL = "https://api.clinpgx.org/v1/download/file/data/clinicalAnnotations.zip"
+)
+
+// maxClinPGx caps the ClinPGx download, which is about 1.2 MB.
+const maxClinPGx = 64 << 20
+
+// Progress is a snapshot of a running update.
+type Progress struct {
+	State   string `json:"state"`            // idle, running, done, failed, cancelled
+	Source  string `json:"source,omitempty"` // the source being processed
+	Step    string `json:"step,omitempty"`   // downloading, verifying, importing
+	Bytes   int64  `json:"bytes"`
+	Total   int64  `json:"total"` // -1 when unknown
+	Records int    `json:"records"`
+	Message string `json:"message,omitempty"`
+	Done    []Done `json:"done,omitempty"`
+}
+
+// Done reports one finished source.
+type Done struct {
+	Source  string `json:"source"`
+	Version string `json:"version"`
+	Records int    `json:"records"`
+}
+
+// Options selects what to update. A file path skips the download.
+type Options struct {
+	Sources     []string // store.SourceClinVar, store.SourceClinPGx; empty means both
+	ClinVarFile string
+	ClinPGxFile string
+}
+
+// Updater downloads and imports the reference data.
+type Updater struct {
+	DB         *store.DB
+	HTTP       *http.Client
+	UserAgent  string
+	ClinVarURL string
+	ClinPGxURL string
+	TempDir    string // where downloads are kept until imported; must be writable
+
+	mu   sync.Mutex
+	prog Progress
+	emit func(Progress)
+}
+
+// New returns an Updater with the default sources.
+func New(db *store.DB, userAgent, tempDir string) *Updater {
+	return &Updater{
+		DB:         db,
+		HTTP:       &http.Client{Timeout: 30 * time.Minute},
+		UserAgent:  userAgent,
+		ClinVarURL: DefaultClinVarURL,
+		ClinPGxURL: DefaultClinPGxURL,
+		TempDir:    tempDir,
+	}
+}
+
+func (u *Updater) set(fn func(*Progress)) {
+	u.mu.Lock()
+	fn(&u.prog)
+	p := u.prog
+	p.Done = append([]Done(nil), u.prog.Done...)
+	emit := u.emit
+	u.mu.Unlock()
+	if emit != nil {
+		emit(p)
+	}
+}
+
+// Run updates the selected sources in order. report receives progress; it may
+// be nil. A failure leaves the stored data of the failed source unchanged.
+func (u *Updater) Run(ctx context.Context, opt Options, report func(Progress)) error {
+	u.mu.Lock()
+	u.prog = Progress{State: "running", Total: -1}
+	u.emit = report
+	u.mu.Unlock()
+
+	sources := opt.Sources
+	if len(sources) == 0 {
+		sources = []string{store.SourceClinVar, store.SourceClinPGx}
+	}
+	for _, src := range sources {
+		var d Done
+		var err error
+		switch src {
+		case store.SourceClinVar:
+			d, err = u.clinVar(ctx, opt.ClinVarFile)
+		case store.SourceClinPGx:
+			d, err = u.clinPGx(ctx, opt.ClinPGxFile)
+		default:
+			err = fmt.Errorf("unknown source %q (want %s or %s)", src, store.SourceClinVar, store.SourceClinPGx)
+		}
+		if err != nil {
+			state := "failed"
+			if errors.Is(err, context.Canceled) {
+				state = "cancelled"
+			}
+			u.set(func(p *Progress) { p.State, p.Message = state, err.Error() })
+			return fmt.Errorf("%s: %w", src, err)
+		}
+		u.set(func(p *Progress) { p.Done = append(p.Done, d) })
+	}
+	u.set(func(p *Progress) { p.State, p.Source, p.Step = "done", "", "" })
+	return nil
+}
+
+// countingReader reports bytes read.
+type countingReader struct {
+	r  io.Reader
+	fn func(n int64)
+	n  int64
+}
+
+func (c *countingReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.n += int64(n)
+	c.fn(c.n)
+	return n, err
+}
+
+func (u *Updater) get(ctx context.Context, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", u.UserAgent)
+	res, err := u.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK {
+		_ = res.Body.Close()
+		return nil, fmt.Errorf("GET %s: %s", url, res.Status)
+	}
+	return res, nil
+}
+
+// download saves url to a temporary file and returns its path and MD5.
+func (u *Updater) download(ctx context.Context, source, url string) (string, string, error) {
+	res, err := u.get(ctx, url)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = res.Body.Close() }()
+	tmp, err := os.CreateTemp(u.TempDir, ".download-*")
+	if err != nil {
+		return "", "", err
+	}
+	h := md5.New() //nolint:gosec // see the import comment
+	u.set(func(p *Progress) {
+		p.Source, p.Step, p.Bytes, p.Total, p.Records = source, "downloading", 0, res.ContentLength, 0
+	})
+	cr := &countingReader{r: res.Body, fn: func(n int64) {
+		if n%(1<<20) < 32<<10 { // about once per MB
+			u.set(func(p *Progress) { p.Bytes = n })
+		}
+	}}
+	_, err = io.Copy(io.MultiWriter(tmp, h), cr)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+		return "", "", fmt.Errorf("downloading %s: %w", url, err)
+	}
+	u.set(func(p *Progress) { p.Bytes = cr.n })
+	return tmp.Name(), hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// expectedMD5 fetches ClinVar's .md5 file: "<hash>  <name>".
+func (u *Updater) expectedMD5(ctx context.Context, url string) (string, error) {
+	res, err := u.get(ctx, url+".md5")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = res.Body.Close() }()
+	b, err := io.ReadAll(io.LimitReader(res.Body, 4096))
+	if err != nil {
+		return "", err
+	}
+	f := strings.Fields(string(b))
+	if len(f) == 0 || len(f[0]) != 32 {
+		return "", fmt.Errorf("unexpected checksum file at %s.md5", url)
+	}
+	return strings.ToLower(f[0]), nil
+}
+
+func (u *Updater) clinVar(ctx context.Context, file string) (Done, error) {
+	src := store.SourceInfo{URL: u.ClinVarURL, UpdatedAt: time.Now()}
+	path := file
+	if path == "" {
+		want, err := u.expectedMD5(ctx, u.ClinVarURL)
+		if err != nil {
+			return Done{}, fmt.Errorf("fetching checksum: %w", err)
+		}
+		var got string
+		path, got, err = u.download(ctx, store.SourceClinVar, u.ClinVarURL)
+		if err != nil {
+			return Done{}, err
+		}
+		defer func() { _ = os.Remove(path) }()
+		if got != want {
+			return Done{}, fmt.Errorf("checksum mismatch: downloaded %s, ClinVar lists %s; try again", got, want)
+		}
+	} else {
+		src.URL = "file://" + filepath.Base(file)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return Done{}, err
+	}
+	defer func() { _ = f.Close() }()
+	var r io.Reader = f
+	if gz, err := gzip.NewReader(f); err == nil {
+		defer func() { _ = gz.Close() }()
+		r = gz
+	} else if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+		return Done{}, serr
+	}
+
+	u.set(func(p *Progress) { p.Source, p.Step, p.Records = store.SourceClinVar, "importing", 0 })
+	kept := 0
+	n, err := u.DB.ReplaceClinVar(ctx, src, func(add func(*clinvar.Record) error) (string, error) {
+		h, _, err := clinvar.Parse(r, func(rec *clinvar.Record) error {
+			if kept++; kept%5000 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				u.set(func(p *Progress) { p.Records = kept })
+			}
+			return add(rec)
+		})
+		if err != nil {
+			return "", err
+		}
+		if h.Reference != "" && !strings.EqualFold(h.Reference, "GRCh37") {
+			return "", fmt.Errorf("this ClinVar file is on %s; snpdex needs the GRCh37 release, which matches chip files", h.Reference)
+		}
+		src.Version = h.FileDate
+		return h.FileDate, nil
+	})
+	if err != nil {
+		return Done{}, err
+	}
+	u.set(func(p *Progress) { p.Records = n })
+	return Done{Source: store.SourceClinVar, Version: src.Version, Records: n}, nil
+}
+
+func (u *Updater) clinPGx(ctx context.Context, file string) (Done, error) {
+	src := store.SourceInfo{URL: u.ClinPGxURL, UpdatedAt: time.Now()}
+	var data []byte
+	var err error
+	if file != "" {
+		src.URL = "file://" + filepath.Base(file)
+		data, err = os.ReadFile(file)
+	} else {
+		var path string
+		path, _, err = u.download(ctx, store.SourceClinPGx, u.ClinPGxURL)
+		if err == nil {
+			defer func() { _ = os.Remove(path) }()
+			var fi os.FileInfo
+			if fi, err = os.Stat(path); err == nil && fi.Size() > maxClinPGx {
+				err = fmt.Errorf("download is %d bytes, larger than expected", fi.Size())
+			} else if err == nil {
+				data, err = os.ReadFile(path)
+			}
+		}
+	}
+	if err != nil {
+		return Done{}, err
+	}
+	u.set(func(p *Progress) { p.Source, p.Step, p.Records = store.SourceClinPGx, "importing", 0 })
+	rel, err := clinpgx.ReadZip(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return Done{}, err
+	}
+	src.Version = rel.Created
+	n, err := u.DB.ReplaceClinPGx(ctx, src, rel.Annotations)
+	if err != nil {
+		return Done{}, err
+	}
+	u.set(func(p *Progress) { p.Records = n })
+	return Done{Source: store.SourceClinPGx, Version: rel.Created, Records: n}, nil
+}

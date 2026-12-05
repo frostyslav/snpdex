@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>snpdex</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <a class="brand" href="/" aria-label="snpdex home">
+      <img src="/static/favicon.svg" alt="" width="28" height="28">
+      <span>snpdex</span>
+    </a>
+    <p id="genome-line" class="bar-info">Loading&hellip;</p>
+    <nav class="bar-actions" aria-label="Actions">
+      <button id="data-btn" class="btn ghost" type="button">Data</button>
+      <div class="popover-wrap">
+        <button id="export-btn" class="btn ghost" type="button" aria-haspopup="menu" aria-expanded="false">Export</button>
+        <div id="export-menu" class="popover" role="menu" hidden>
+          <button type="button" role="menuitem" data-export="csv">CSV</button>
+          <button type="button" role="menuitem" data-export="xlsx">Excel workbook</button>
+          <button type="button" role="menuitem" data-export="json">JSON</button>
+          <button type="button" role="menuitem" id="print-btn">Print or save as PDF</button>
+        </div>
+      </div>
+      <div class="popover-wrap">
+        <button id="columns-btn" class="btn ghost" type="button" aria-haspopup="true" aria-expanded="false">Columns</button>
+        <div id="columns-menu" class="popover" hidden></div>
+      </div>
+      <button id="chat-btn" class="btn ghost" type="button">Ask AI</button>
+      <button id="theme-btn" class="btn ghost square" type="button" aria-label="Switch light or dark theme" title="Theme (d)">&#9680;</button>
+      <button id="help-btn" class="btn ghost square" type="button" aria-label="Keyboard shortcuts" title="Shortcuts (?)">?</button>
+    </nav>
+  </header>
+
+  <div class="layout">
+    <aside class="side" id="side" aria-label="Filters" hidden>
+      <label class="field">
+        <span class="field-label">Search</span>
+        <input id="q" type="search" placeholder="Gene, condition, drug, rsID" autocomplete="off">
+      </label>
+
+      <fieldset class="group" id="class-group">
+        <legend>ClinVar classification</legend>
+        <div id="class-list" class="checks"></div>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>ClinVar review</legend>
+        <label class="field">
+          <span class="field-label">At least</span>
+          <select id="f-stars">
+            <option value="0">any review status</option>
+            <option value="1">1 star: criteria provided</option>
+            <option value="2">2 stars: multiple submitters agree</option>
+            <option value="3">3 stars: expert panel</option>
+            <option value="4">4 stars: practice guideline</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Copies</span>
+          <select id="f-zygosity">
+            <option value="">one or two</option>
+            <option value="heterozygous">one (heterozygous)</option>
+            <option value="homozygous">two (homozygous)</option>
+          </select>
+        </label>
+        <label class="check"><input type="checkbox" id="f-hide-rare"> Hide rare variants</label>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>ClinPGx evidence</legend>
+        <div id="level-list" class="checks"></div>
+      </fieldset>
+
+      <label class="field">
+        <span class="field-label">Chromosome</span>
+        <select id="f-chromosome"><option value="">all</option></select>
+      </label>
+
+      <button id="reset-btn" class="btn wide" type="button">Reset filters</button>
+    </aside>
+
+    <main class="main">
+      <section id="setup" class="setup" hidden></section>
+
+      <section id="results" hidden>
+        <div id="summary" class="summary"></div>
+        <div id="notices"></div>
+
+        <div class="tabs" role="tablist" aria-label="Source">
+          <button type="button" role="tab" class="tab" data-source="" aria-selected="true">All findings</button>
+          <button type="button" role="tab" class="tab" data-source="clinvar" aria-selected="false">Health <small>ClinVar</small></button>
+          <button type="button" role="tab" class="tab" data-source="clinpgx" aria-selected="false">Medicines <small>ClinPGx</small></button>
+          <span class="tabs-fill"></span>
+          <label class="sort">Sort
+            <select id="sort">
+              <option value="importance">most important first</option>
+              <option value="gene">gene</option>
+              <option value="chromosome">position</option>
+              <option value="rsid">rsID</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="table-scroll">
+          <table class="findings">
+            <thead><tr id="head-row"></tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+          <p id="empty" class="empty" hidden></p>
+        </div>
+
+        <div class="pager">
+          <span id="count" class="muted"></span>
+          <span class="fill"></span>
+          <label class="muted">Per page
+            <select id="page-size"><option>25</option><option selected>50</option><option>100</option><option>250</option></select>
+          </label>
+          <button id="prev" class="btn small" type="button" aria-label="Previous page">&lsaquo;</button>
+          <span id="page"></span>
+          <button id="next" class="btn small" type="button" aria-label="Next page">&rsaquo;</button>
+        </div>
+      </section>
+
+      <footer class="foot">
+        <p>Your genome stays on this computer. snpdex only downloads public reference data and, if you use it, talks to your own Ollama server.</p>
+        <p>Data: <a href="https://www.ncbi.nlm.nih.gov/clinvar/" rel="noopener noreferrer" target="_blank">ClinVar</a> (NCBI) and
+          <a href="https://www.clinpgx.org/" rel="noopener noreferrer" target="_blank">ClinPGx</a> (CC BY-SA 4.0).
+          Educational use only, not medical advice.</p>
+      </footer>
+    </main>
+  </div>
+
+  <dialog id="data-dialog" class="sheet" aria-labelledby="data-title">
+    <header class="sheet-head">
+      <h2 id="data-title">Data</h2>
+      <button class="btn ghost square" type="button" data-close aria-label="Close">&times;</button>
+    </header>
+    <div id="data-body" class="sheet-body"></div>
+  </dialog>
+
+  <dialog id="help-dialog" class="sheet narrow" aria-labelledby="help-title">
+    <header class="sheet-head">
+      <h2 id="help-title">Keyboard shortcuts</h2>
+      <button class="btn ghost square" type="button" data-close aria-label="Close">&times;</button>
+    </header>
+    <div class="sheet-body">
+      <table class="keys">
+        <tr><td><kbd>/</kbd></td><td>Search</td></tr>
+        <tr><td><kbd>j</kbd> <kbd>k</kbd></td><td>Next or previous finding</td></tr>
+        <tr><td><kbd>Enter</kbd></td><td>Show or hide details</td></tr>
+        <tr><td><kbd>o</kbd></td><td>Open the finding in ClinVar or ClinPGx</td></tr>
+        <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>Previous or next page</td></tr>
+        <tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></td><td>All, health or medicines tab</td></tr>
+        <tr><td><kbd>x</kbd></td><td>Reset filters</td></tr>
+        <tr><td><kbd>e</kbd></td><td>Export the current view as CSV</td></tr>
+        <tr><td><kbd>a</kbd></td><td>Ask AI</td></tr>
+        <tr><td><kbd>d</kbd></td><td>Light or dark theme</td></tr>
+        <tr><td><kbd>?</kbd></td><td>This list</td></tr>
+        <tr><td><kbd>Esc</kbd></td><td>Close</td></tr>
+      </table>
+    </div>
+  </dialog>
+
+  <aside id="chat" class="drawer" aria-label="Ask AI" hidden>
+    <header class="drawer-head">
+      <div>
+        <h2>Ask about your results</h2>
+        <p id="chat-note" class="muted"></p>
+      </div>
+      <button id="chat-close" class="btn ghost square" type="button" aria-label="Close">&times;</button>
+    </header>
+    <div class="drawer-tools">
+      <label class="muted">Model <select id="chat-model"></select></label>
+      <button id="chat-clear" class="btn small" type="button">New conversation</button>
+    </div>
+    <div id="chat-log" class="chat-log" aria-live="polite"></div>
+    <form id="chat-form" class="chat-form">
+      <textarea id="chat-input" rows="2" maxlength="4000" placeholder="For example: which of my results matter for medication?" aria-label="Question"></textarea>
+      <button class="btn primary" type="submit">Send</button>
+    </form>
+  </aside>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

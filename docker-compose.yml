@@ -1,0 +1,52 @@
+# Runs a prebuilt image instead of building locally.
+#   docker compose up -d                       # web interface on http://localhost:8080
+#   docker compose run --rm import /input/genome.zip
+#   docker compose run --rm update      # download ClinVar and ClinPGx
+#
+# Environment variables (all optional):
+#   SNPDEX_IMAGE  image to run                      (default: docker.io/frostyslav/snpdex:latest)
+#   SNPDEX_PORT   host port, bound to 127.0.0.1     (default: 8080)
+#   INPUT_DIR     host folder with your raw DNA file (default: ./input)
+#   SNPDEX_LOG_LEVEL  debug logs every request     (default: info)
+#   OLLAMA_URL    Ollama server for AI explanations  (default: http://host.docker.internal:11434)
+x-snpdex: &snpdex
+  image: ${SNPDEX_IMAGE:-docker.io/frostyslav/snpdex:latest}
+  volumes:
+    - snpdex_data:/data
+    - ${INPUT_DIR:-./input}:/input:ro
+
+services:
+  snpdex:
+    <<: *snpdex
+    # Published on this machine only. There is no login, so do not expose it
+    # to a network you do not trust.
+    ports:
+      - "127.0.0.1:${SNPDEX_PORT:-8080}:8080"
+    environment:
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      SNPDEX_LOG_LEVEL: ${SNPDEX_LOG_LEVEL:-info}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # One-off jobs, not started by "docker compose up".
+  import:
+    <<: *snpdex
+    profiles: [tools]
+    # "run --rm import FILE" appends FILE to this entrypoint.
+    entrypoint: ["/usr/local/bin/snpdex", "import"]
+  update:
+    <<: *snpdex
+    profiles: [tools]
+    entrypoint: ["/usr/local/bin/snpdex", "update"]
+
+volumes:
+  snpdex_data:

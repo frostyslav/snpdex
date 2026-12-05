@@ -1,0 +1,6 @@
+/bin/
+/data/
+/input/
+*.test
+.DS_Store
+.git
