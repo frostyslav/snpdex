@@ -1,7 +1,7 @@
 # Runs a prebuilt image instead of building locally.
 #   docker compose up -d                       # web interface on http://localhost:8080
 #   docker compose run --rm import /input/genome.zip
-#   docker compose run --rm update      # download ClinVar and ClinPGx
+#   docker compose run --rm update      # download ClinVar, ClinPGx and the GWAS Catalog
 #
 # Environment variables (all optional):
 #   SNPDEX_IMAGE  image to run                      (default: docker.io/frostyslav/snpdex:latest)

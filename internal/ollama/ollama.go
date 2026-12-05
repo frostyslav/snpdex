@@ -180,6 +180,22 @@ func describe(b *strings.Builder, f analysis.Finding) {
 		fmt.Fprintf(b, "Statement for this genotype: %s\n", oneLine(f.Summary, 700))
 		return
 	}
+	if f.Source == analysis.SourceGWAS {
+		fmt.Fprintf(b, "Source: GWAS Catalog, an association found in genome-wide association studies; it shows a statistical link in populations, not that the variant causes the trait\n")
+		fmt.Fprintf(b, "Trait: %s\n", oneLine(f.Summary, 300))
+		fmt.Fprintf(b, "Risk allele: %s; copies carried: %d, %s\n", oneLine(f.RiskAllele, 4), f.Copies, f.Zygosity)
+		if f.Strand == "converted" {
+			fmt.Fprintf(b, "The study reported the risk allele as %s on the opposite strand; %s is the same allele on the strand the DNA file uses\n",
+				oneLine(f.ReportedAllele, 4), oneLine(f.RiskAllele, 4))
+		}
+		fmt.Fprintf(b, "P-value: %s; effect size (odds ratio or beta, with confidence interval): %s; studies reporting it: %d\n",
+			oneLine(f.PValue, 20), orUnknown(oneLine(f.Effect, 120)), f.Studies)
+		if f.RiskAlleleAF != nil {
+			fmt.Fprintf(b, "Frequency of the risk allele in the study: %.3g\n", *f.RiskAlleleAF)
+		}
+		fmt.Fprintf(b, "Strongest study: %s (%s)\n", orUnknown(oneLine(f.StudyTitle, 200)), orUnknown(oneLine(f.Citation, 120)))
+		return
+	}
 	fmt.Fprintf(b, "Source: ClinVar, classification %q, review status %q (%d of 4 stars)\n", oneLine(f.Significance, 120), oneLine(f.ReviewStatus, 120), f.Stars)
 	fmt.Fprintf(b, "Copies of the classified allele (%s): %d, %s\n", f.Alt, f.Copies, f.Zygosity)
 	fmt.Fprintf(b, "Conditions: %s\n", joined(f.Conditions, 500))

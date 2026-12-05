@@ -9,9 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/frostyslav/snpdex/internal/analysis"
 	"github.com/frostyslav/snpdex/internal/clinpgx"
 	"github.com/frostyslav/snpdex/internal/clinvar"
 	"github.com/frostyslav/snpdex/internal/genome"
+	"github.com/frostyslav/snpdex/internal/gwas"
 )
 
 var ctx = context.Background()
@@ -199,4 +201,142 @@ func TestConcurrentReadsDuringWrite(t *testing.T) {
 		}
 	}
 	wg.Wait()
+}
+
+func gwasRecords(as ...gwas.Association) func(func(*gwas.Association) error) (string, error) {
+	return func(add func(*gwas.Association) error) (string, error) {
+		for i := range as {
+			if err := add(&as[i]); err != nil {
+				return "", err
+			}
+		}
+		return "2026-11-18", nil
+	}
+}
+
+func malaria() gwas.Association {
+	return gwas.Association{RSID: "rs334", Gene: "HBB", Trait: "malaria", Allele: "A", PValue: "1E-20", MLogP: 20,
+		Effect: "2.1 [1.5-2.7]", RiskAF: 0.05, HasRiskAF: true, PubMed: "1", Author: "Doe J", Journal: "Nature",
+		Date: "2017-10-23", Study: "A study", Accession: "GCST1"}
+}
+
+func TestGWASRoundTrip(t *testing.T) {
+	s := newStore(t)
+	saveGenome(t, s.DB, "rs334\t11\t5248232\tAT\nrs4244285\t10\t96541616\tAG\n")
+	other := malaria()
+	other.RSID = "rs999" // not in the genome
+	noAF := malaria()
+	noAF.Trait, noAF.HasRiskAF, noAF.RiskAF = "anemia", false, 0
+	n, err := s.DB.ReplaceGWAS(ctx, SourceInfo{URL: "u", UpdatedAt: time.Now()}, gwasRecords(malaria(), other, noAF))
+	if err != nil || n != 3 { // three distinct associations
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	snap := s.Snapshot(ctx)
+	if snap.Err != nil || len(snap.Findings) != 2 || snap.Stats.GWAS != 2 {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+	var f *analysis.Finding
+	for i := range snap.Findings {
+		if snap.Findings[i].Summary == "malaria" {
+			f = &snap.Findings[i]
+		}
+	}
+	if f == nil || f.Source != "gwas" || f.RiskAllele != "A" || f.Copies != 1 || f.Studies != 1 || f.RiskAlleleAF == nil || *f.RiskAlleleAF != 0.05 ||
+		f.Citation != "Doe J, Nature, 2017" || f.Chromosome != "11" {
+		t.Errorf("finding = %+v", f)
+	}
+	if got, ok := snap.Finding(f.ID); !ok || got.RSID != "rs334" {
+		t.Errorf("lookup by ID %q failed", f.ID)
+	}
+	if len(snap.Sources) != 1 || snap.Sources[0].Name != SourceGWAS || snap.Sources[0].Records != 3 || snap.Sources[0].Version != "2026-11-18" {
+		t.Errorf("sources = %+v", snap.Sources)
+	}
+}
+
+// The catalog lists an association once per study. The strongest one is
+// shown, with the number of distinct studies; other alleles and traits stay
+// separate, and a trait written in another case counts as the same trait.
+func TestGWASMergesStudies(t *testing.T) {
+	s := newStore(t)
+	saveGenome(t, s.DB, "rs334\t11\t5248232\tAT\n")
+	weaker := malaria()
+	weaker.Accession, weaker.PValue, weaker.MLogP, weaker.PubMed, weaker.Trait = "GCST2", "5E-9", 8.3, "2", "Malaria"
+	stronger := malaria()
+	stronger.Accession, stronger.PValue, stronger.MLogP, stronger.PubMed = "GCST3", "1E-30", 30, "3"
+	again := stronger // the same study listing the variant twice counts once
+	otherTrait := malaria()
+	otherTrait.Trait = "height"
+	otherAllele := malaria()
+	otherAllele.Allele = "T" // the genome has no T
+	n, err := s.DB.ReplaceGWAS(ctx, SourceInfo{UpdatedAt: time.Now()}, gwasRecords(malaria(), weaker, stronger, again, otherTrait, otherAllele))
+	if err != nil || n != 3 {
+		t.Fatalf("stored %d merged associations, err %v; want 3", n, err)
+	}
+	got, err := s.DB.GWASForGenome(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 { // malaria (merged), height, and the T allele: the genome is only filtered by rsID
+		t.Fatalf("got %d: %+v", len(got), got)
+	}
+	var m *gwas.Association
+	for i := range got {
+		if got[i].Trait == "malaria" && got[i].Allele == "A" {
+			m = &got[i]
+		}
+	}
+	if m == nil || m.Studies != 3 || m.PubMed != "3" || m.PValue != "1E-30" || m.Accession != "GCST3" || m.Study != "A study" || m.Author != "Doe J" {
+		t.Errorf("merged = %+v", m)
+	}
+	// The merge happens at import: the table holds one row per association.
+	var rows int
+	if err := s.DB.sql.QueryRowContext(ctx, "SELECT COUNT(*) FROM gwas_association").Scan(&rows); err != nil || rows != 3 {
+		t.Errorf("stored rows = %d, err %v", rows, err)
+	}
+}
+
+// A database written before GWAS support has schema version 1 and keeps its
+// data when opened.
+func TestMigratesFromVersion1(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveGenome(t, db, "rs334\t11\t5248232\tAT\n")
+	if _, err := db.sql.ExecContext(ctx, "DROP TABLE gwas_association; DROP TABLE gwas_study; PRAGMA user_version = 1"); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	db, err = OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var v int
+	if err := db.sql.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil || v != schemaVersion {
+		t.Errorf("user_version = %d, err %v; want %d", v, err, schemaVersion)
+	}
+	if g, err := db.LoadGenome(ctx); err != nil || g.Len() != 1 {
+		t.Errorf("genome after migration: %v, %v", g, err)
+	}
+	if _, err := db.ReplaceGWAS(ctx, SourceInfo{UpdatedAt: time.Now()}, gwasRecords(malaria())); err != nil {
+		t.Errorf("GWAS table missing after migration: %v", err)
+	}
+}
+
+func TestRefusesNewerSchema(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.ExecContext(ctx, "PRAGMA user_version = 99"); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	if _, err := OpenDB(dir); err == nil {
+		t.Error("want an error for a database from a newer snpdex")
+	}
 }

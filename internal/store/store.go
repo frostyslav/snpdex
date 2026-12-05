@@ -110,11 +110,15 @@ func (s *Store) build(ctx context.Context, gen int64) (*Snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("loading ClinPGx: %w", err)
 	}
+	gw, err := s.DB.GWASForGenome(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("loading GWAS Catalog: %w", err)
+	}
 	srcs, err := s.DB.Sources(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("loading sources: %w", err)
 	}
-	fs, chk := analysis.Build(g, cv, pgx)
+	fs, chk := analysis.Build(g, cv, pgx, gw)
 	byID := make(map[string]int, len(fs))
 	for i := range fs {
 		byID[fs[i].ID] = i

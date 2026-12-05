@@ -18,7 +18,7 @@ import (
 // Header names the exported columns, in order.
 var Header = []string{
 	"Source", "rsID", "Gene", "Chromosome", "Position", "Your genotype", "Finding", "Zygosity",
-	"Conditions or drugs", "Details", "Review stars", "Rare variant", "Link",
+	"Conditions, drugs or traits", "Details", "Review stars", "Rare variant", "Link",
 }
 
 type cell struct {
@@ -29,8 +29,11 @@ type cell struct {
 func num(v float64) cell { return cell{num: &v} }
 
 func sourceName(s string) string {
-	if s == analysis.SourceClinPGx {
+	switch s {
+	case analysis.SourceClinPGx:
 		return "ClinPGx"
+	case analysis.SourceGWAS:
+		return "GWAS Catalog"
 	}
 	return "ClinVar"
 }
@@ -40,9 +43,14 @@ func row(f *analysis.Finding) []cell {
 	details := f.ReviewStatus
 	stars := num(float64(f.Stars))
 	rare := cell{text: yesNo(f.Rare)}
-	if f.Source == analysis.SourceClinPGx {
+	switch f.Source {
+	case analysis.SourceClinPGx:
 		what = strings.Join(f.Drugs, "; ")
 		details = f.Summary
+		stars, rare = cell{}, cell{}
+	case analysis.SourceGWAS:
+		what = f.Summary
+		details = gwasDetails(f)
 		stars, rare = cell{}, cell{}
 	}
 	return []cell{
@@ -60,6 +68,32 @@ func row(f *analysis.Finding) []cell {
 		rare,
 		{text: f.URL},
 	}
+}
+
+// gwasDetails summarizes the evidence of a GWAS Catalog association, for
+// example "risk allele G, p=4E-12, effect 1.2 [1.1-1.3], 3 studies; Doe J, Nature, 2017".
+func gwasDetails(f *analysis.Finding) string {
+	allele := "risk allele " + f.RiskAllele
+	if f.Strand == "converted" {
+		allele += " (reported as " + f.ReportedAllele + " on the minus strand)"
+	}
+	parts := []string{allele, "p=" + f.PValue}
+	if f.Effect != "" {
+		parts = append(parts, "effect "+f.Effect)
+	}
+	parts = append(parts, strconv.Itoa(f.Studies)+" "+plural(f.Studies, "study", "studies"))
+	out := strings.Join(parts, ", ")
+	if f.Citation != "" {
+		out += "; " + f.Citation
+	}
+	return out
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 func yesNo(b bool) string {

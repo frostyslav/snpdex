@@ -197,7 +197,7 @@
     const haveData = s.sources.length > 0;
     $('setup').replaceChildren(
       h('h1', { text: 'Explore your DNA data' }),
-      h('p', { text: 'snpdex compares the raw data file from a consumer DNA test with ClinVar, the public archive of clinically relevant variants, and ClinPGx, which describes how genotypes affect drug response. Everything runs on this computer.' }),
+      h('p', { text: 'snpdex compares the raw data file from a consumer DNA test with ClinVar, the public archive of clinically relevant variants, ClinPGx, which describes how genotypes affect drug response, and the GWAS Catalog, which lists variants linked to traits in large studies. Everything runs on this computer.' }),
       h('div', { class: 'steps' },
         h('div', { class: 'step' + (g.loaded ? ' done' : '') },
           h('h2', { text: g.loaded ? 'Genome imported' : 'Import your raw data' }),
@@ -207,7 +207,7 @@
           importReport()),
         h('div', { class: 'step' + (haveData ? ' done' : '') },
           h('h2', { text: haveData ? 'Reference data downloaded' : 'Download the reference data' }),
-          h('p', { text: 'About 200 MB from NCBI and ClinPGx; it takes a minute or two. Your genome is not sent anywhere.' }),
+          h('p', { text: 'About 300 MB from NCBI, ClinPGx and the GWAS Catalog; it takes a few minutes. Your genome is not sent anywhere.' }),
           updatePanel())));
   }
 
@@ -273,7 +273,7 @@
     return h('div', {}, parts);
   }
 
-  const label = (source) => (source === 'clinpgx' ? 'ClinPGx' : 'ClinVar');
+  const label = (source) => ({ clinpgx: 'ClinPGx', gwas: 'GWAS Catalog' })[source] || 'ClinVar';
 
   async function startUpdate() {
     try {
@@ -320,6 +320,7 @@
       { n: count(st.classes, 'risk') + count(st.classes, 'protective'), text: 'risk factors and protective variants', c: 'var(--c-risk)', apply: (f) => { f.source = 'clinvar'; f.classes = new Set(['risk', 'protective']); } },
       { n: strongPgx, text: 'medicine findings with strong evidence (level 1-2)', c: 'var(--c-pgx)', apply: (f) => { f.source = 'clinpgx'; f.levels = new Set(['1A', '1B', '2A', '2B']); } },
       { n: count(st.classes, 'conflicting'), text: 'conflicting classifications', c: 'var(--c-conflicting)', apply: (f) => { f.source = 'clinvar'; f.classes = new Set(['conflicting']); } },
+      { n: st.gwas, text: 'trait associations from the GWAS Catalog', c: 'var(--c-gwas)', apply: (f) => { f.source = 'gwas'; } },
       { n: st.findings, text: 'findings in total', c: 'var(--line)', apply: () => {} },
     ];
     $('summary').replaceChildren(...tiles.map((t) => h('button', {
@@ -341,6 +342,11 @@
     if (chk.checked >= 200 && chk.mismatches / chk.checked > 0.02) {
       notes.push(h('div', { class: 'notice bad' }, h('p', {
         text: `${fmt.format(chk.mismatches)} of ${fmt.format(chk.checked)} ClinVar positions in your file have a base ClinVar does not list there. That is more than expected; the file may use another strand or genome build, so treat the results with caution.`,
+      })));
+    }
+    if (chk.gwas_unclear > 0 && state.filters.source === 'gwas') {
+      notes.push(h('div', { class: 'notice' }, h('p', {
+        text: `${fmt.format(chk.gwas_unclear)} associations are left out because your genotype cannot tell which DNA strand the study used. ${fmt.format(chk.gwas_converted)} risk alleles reported on the minus strand were converted and are marked.`,
       })));
     }
     $('notices').replaceChildren(...notes);
@@ -380,6 +386,7 @@
   }
 
   function changed() {
+    if (hasResults()) renderNotices();
     state.page = 1;
     state.current = 0;
     state.open.clear();
@@ -406,6 +413,7 @@
   }
 
   function colorOf(f) {
+    if (f.source === 'gwas') return 'var(--c-gwas)';
     return f.source === 'clinpgx' ? 'var(--c-pgx)' : `var(--c-${f.class})`;
   }
 
@@ -413,7 +421,7 @@
     switch (col.id) {
       case 'finding':
         return h('td', {}, h('span', { class: 'label', css: { '--c': colorOf(f) }, text: f.source === 'clinpgx' ? 'Drug response' : f.label }),
-          h('span', { class: 'src', text: f.source === 'clinpgx' ? 'ClinPGx' : 'ClinVar' }));
+          h('span', { class: 'src', text: label(f.source) }));
       case 'gene':
         return h('td', {}, h('span', { class: 'gene', text: f.gene || '\u2014' }));
       case 'rsid':
@@ -425,12 +433,18 @@
         if (f.source === 'clinpgx') {
           return h('td', { class: 'what' }, h('span', { text: f.drugs.join(', ') }), h('span', { class: 'sub', text: f.summary }));
         }
+        if (f.source === 'gwas') {
+          return h('td', { class: 'what' }, h('span', { text: f.summary }),
+            h('span', { class: 'sub' }, `risk allele ${f.risk_allele}, ${f.studies} ${f.studies === 1 ? 'study' : 'studies'}`,
+              f.strand === 'converted' ? [' ', h('span', { class: 'tag', title: `Reported as ${f.reported_allele} on the minus strand`, text: 'strand converted' })] : null));
+        }
         const conds = f.conditions || [];
         return h('td', { class: 'what' }, h('span', { text: conds[0] || 'No condition named' }),
           conds.length > 1 ? h('span', { class: 'sub', text: `and ${conds.length - 1} more` }) : null,
           f.rare ? h('span', { class: 'sub' }, h('span', { class: 'tag', text: 'rare variant' })) : null);
       }
       case 'evidence':
+        if (f.source === 'gwas') return h('td', {}, h('span', { class: 'level gwas', title: 'p-value of the strongest study', text: 'p ' + f.p_value }));
         return h('td', {}, f.source === 'clinpgx' ? h('span', { class: 'level', title: 'ClinPGx level of evidence, 1A strongest', text: f.level }) : stars(f.stars));
       case 'toggle':
         return h('td', { 'aria-hidden': 'true' }, h('span', { class: 'chev', text: '\u203a' }));
@@ -488,7 +502,7 @@
   // ------------------------------------------------------------- details ---
 
   function details(f) {
-    const facts = f.source === 'clinpgx' ? pgxFacts(f) : clinvarFacts(f);
+    const facts = f.source === 'clinpgx' ? pgxFacts(f) : f.source === 'gwas' ? gwasFacts(f) : clinvarFacts(f);
     return h('div', { class: 'detail' }, h('div', {}, facts), aiBox(f));
   }
 
@@ -518,6 +532,32 @@
     ];
   }
 
+  function gwasFacts(f) {
+    const copies = f.copies === 1 ? 'one copy' : 'two copies';
+    const items = [
+      ['Trait', f.summary],
+      ['Your genotype', `${f.genotype}: ${copies} of the ${f.risk_allele} allele, ${f.zygosity}`],
+      ['Risk allele', f.strand === 'converted'
+        ? `${f.risk_allele}, converted: the study reported ${f.reported_allele}, the same allele read on the opposite (minus) strand`
+        : `${f.risk_allele}, as reported`],
+      ['Strongest p-value', f.p_value],
+      ['Effect size', f.effect || 'not reported'],
+      ['Risk allele frequency', f.risk_allele_freq != null ? `${(f.risk_allele_freq * 100).toPrecision(2)}% in the study` : 'not reported'],
+      ['Studies', fmt.format(f.studies)],
+      ['Position', `chromosome ${f.chromosome}, ${fmt.format(f.position)} (your file's build)`],
+    ];
+    return [
+      h('h3', { text: 'GWAS Catalog association' }),
+      h('dl', {}, items.map(([k, v]) => [h('dt', { text: k }), h('dd', {}, v)])),
+      h('h3', { text: 'Strongest study' }),
+      h('p', { text: f.study_title || 'not stated' }),
+      h('p', { class: 'muted', text: f.citation }),
+      h('div', { class: 'notice' }, h('p', { text: 'A genome-wide association is a statistical link found across many people. It does not mean the variant causes the trait, and each variant usually changes the odds only a little. The catalog reports the risk allele as the study did; if your chip reports the other strand, the result can be wrong.' })),
+      h('div', { class: 'links' },
+        h('a', { class: 'btn small', href: f.url, target: '_blank', rel: 'noopener noreferrer', text: 'Open in the GWAS Catalog' }),
+        f.pubmed_id ? h('a', { class: 'btn small', href: 'https://pubmed.ncbi.nlm.nih.gov/' + encodeURIComponent(f.pubmed_id) + '/', target: '_blank', rel: 'noopener noreferrer', text: 'Open the study in PubMed' }) : null),
+    ];
+  }
   function pgxFacts(f) {
     return [
       h('h3', { text: 'ClinPGx clinical annotation' }),
@@ -649,6 +689,7 @@
               h('td', { text: fmt.format(src.records) }), h('td', { text: date(src.updated_at) })))))
           : h('p', { text: 'Nothing downloaded yet.' }),
         h('p', {}, 'ClinVar releases monthly. snpdex keeps pathogenic, likely pathogenic, conflicting, risk, drug-response and protective classifications, and leaves out benign and uncertain ones. ',
+          'The GWAS Catalog is kept by NHGRI-EBI; snpdex keeps associations with a p-value below 5\u00d710\u207b\u2078 that name one variant and one risk allele. ',
           'ClinPGx data is licensed ', h('a', { href: 'https://creativecommons.org/licenses/by-sa/4.0/', target: '_blank', rel: 'noopener noreferrer', text: 'CC BY-SA 4.0' }), '.'),
         updatePanel()));
   }
@@ -769,6 +810,7 @@
       case '1': setSource(''); break;
       case '2': setSource('clinvar'); break;
       case '3': setSource('clinpgx'); break;
+      case '4': setSource('gwas'); break;
       case 'x': resetFilters(); break;
       case 'e': exportAs('csv'); break;
       case 'a': toggleChat(); break;

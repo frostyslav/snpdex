@@ -24,7 +24,7 @@ func TestRealFiles(t *testing.T) {
 	defer func() { _ = db.Close() }()
 	start := time.Now()
 	var last Progress
-	if err := New(db, "test", dir).Run(context.Background(), Options{ClinVarFile: vcf, ClinPGxFile: zip}, func(p Progress) { last = p }); err != nil {
+	if err := New(db, "test", dir).Run(context.Background(), Options{Sources: []string{store.SourceClinVar, store.SourceClinPGx}, ClinVarFile: vcf, ClinPGxFile: zip}, func(p Progress) { last = p }); err != nil {
 		t.Fatal(err)
 	}
 	fi, _ := os.Stat(db.Path())

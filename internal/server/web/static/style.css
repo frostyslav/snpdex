@@ -19,6 +19,7 @@
   --c-protective: #2b7a3d;
   --c-other: #5d6b7a;
   --c-pgx: #0e7090;
+  --c-gwas: #3b6a1f;
 
   --radius: 10px;
   --shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 3px rgba(16, 24, 40, 0.08);
@@ -45,6 +46,7 @@
   --c-protective: #5fcf7b;
   --c-other: #98a2b3;
   --c-pgx: #47c1e0;
+  --c-gwas: #a3d56f;
   --shadow: none;
   color-scheme: dark;
 }
@@ -206,6 +208,7 @@ table.findings { width: 100%; border-collapse: collapse; }
 .what .sub { display: block; font-size: 0.85rem; color: var(--ink-3); margin-top: 0.15rem; }
 .stars { color: var(--c-conflicting); letter-spacing: 0.05em; white-space: nowrap; }
 .stars .off { color: var(--line); }
+.level.gwas { border-color: var(--c-gwas); color: var(--c-gwas); }
 .level { font-weight: 700; font-size: 0.85rem; padding: 0.05rem 0.45rem; border-radius: 5px; border: 1px solid var(--c-pgx); color: var(--c-pgx); white-space: nowrap; }
 .tag { font-size: 0.75rem; font-weight: 600; padding: 0.05rem 0.4rem; border-radius: 4px; background: var(--line-2); color: var(--ink-2); white-space: nowrap; }
 .chev { color: var(--ink-3); transition: transform 0.15s; display: inline-block; }

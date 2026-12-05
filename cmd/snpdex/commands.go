@@ -38,6 +38,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	level := fs.String("log-level", envOr("SNPDEX_LOG_LEVEL", "info"), "debug, info, warn or error")
 	clinvarURL := fs.String("clinvar-url", envOr("SNPDEX_CLINVAR_URL", update.DefaultClinVarURL), "ClinVar GRCh37 VCF to download")
 	clinpgxURL := fs.String("clinpgx-url", envOr("SNPDEX_CLINPGX_URL", update.DefaultClinPGxURL), "ClinPGx clinical annotations zip to download")
+	gwasURL := fs.String("gwas-url", envOr("SNPDEX_GWAS_URL", update.DefaultGWASURL), "GWAS Catalog associations zip to download")
 	var hosts stringList
 	fs.Var(&hosts, "allowed-host", "accept this Host header besides localhost (repeatable; * accepts any)")
 	if err := fs.Parse(args); err != nil {
@@ -64,6 +65,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		UserAgent:    userAgent(),
 		ClinVarURL:   *clinvarURL,
 		ClinPGxURL:   *clinpgxURL,
+		GWASURL:      *gwasURL,
 		MaxUpload:    *maxMB << 20,
 		Metrics:      *metrics,
 		AllowedHosts: hosts,
@@ -222,7 +224,7 @@ func reorder(args []string) []string {
 func needsValue(name string) bool {
 	switch name {
 	case "data-dir", "o", "addr", "ollama-url", "max-upload-mb", "log-level", "allowed-host", "top",
-		"clinvar-url", "clinpgx-url", "clinvar-file", "clinpgx-file", "only":
+		"clinvar-url", "clinpgx-url", "gwas-url", "clinvar-file", "clinpgx-file", "gwas-file", "only":
 		return true
 	}
 	return false
@@ -233,21 +235,23 @@ func needsValue(name string) bool {
 func cmdUpdate(args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("update", stderr)
 	dir := dataDirFlag(fs)
-	only := fs.String("only", "", "update one source: clinvar or clinpgx")
+	only := fs.String("only", "", "update one source: clinvar, clinpgx or gwas")
 	cvFile := fs.String("clinvar-file", "", "import this ClinVar GRCh37 VCF (.vcf or .vcf.gz) instead of downloading it")
 	pgxFile := fs.String("clinpgx-file", "", "import this ClinPGx clinicalAnnotations.zip instead of downloading it")
+	gwasFile := fs.String("gwas-file", "", "import this GWAS Catalog associations zip (gwas-catalog-associations_ontology-annotated-full.zip) instead of downloading it")
 	cvURL := fs.String("clinvar-url", envOr("SNPDEX_CLINVAR_URL", update.DefaultClinVarURL), "ClinVar GRCh37 VCF to download")
 	pgxURL := fs.String("clinpgx-url", envOr("SNPDEX_CLINPGX_URL", update.DefaultClinPGxURL), "ClinPGx clinical annotations zip to download")
+	gwasURL := fs.String("gwas-url", envOr("SNPDEX_GWAS_URL", update.DefaultGWASURL), "GWAS Catalog associations zip to download")
 	if err := fs.Parse(reorder(args)); err != nil {
 		return err
 	}
 	var sources []string
 	switch *only {
 	case "":
-	case store.SourceClinVar, store.SourceClinPGx:
+	case store.SourceClinVar, store.SourceClinPGx, store.SourceGWAS:
 		sources = []string{*only}
 	default:
-		return usageError("--only must be clinvar or clinpgx")
+		return usageError("--only must be clinvar, clinpgx or gwas")
 	}
 
 	db, err := store.OpenDB(*dir)
@@ -259,9 +263,9 @@ func cmdUpdate(args []string, stdout, stderr io.Writer) error {
 	defer stop()
 
 	u := update.New(db, userAgent(), *dir)
-	u.ClinVarURL, u.ClinPGxURL = *cvURL, *pgxURL
+	u.ClinVarURL, u.ClinPGxURL, u.GWASURL = *cvURL, *pgxURL, *gwasURL
 	var lastLine string
-	err = u.Run(ctx, update.Options{Sources: sources, ClinVarFile: *cvFile, ClinPGxFile: *pgxFile}, func(p update.Progress) {
+	err = u.Run(ctx, update.Options{Sources: sources, ClinVarFile: *cvFile, ClinPGxFile: *pgxFile, GWASFile: *gwasFile}, func(p update.Progress) {
 		line := progressLine(p)
 		if line != "" && line != lastLine {
 			lastLine = line
@@ -325,15 +329,19 @@ func cmdStats(args []string, stdout, stderr io.Writer) error {
 	s := snap.Stats
 	fmt.Fprintf(stdout, "Genome:    %d SNPs (%s %s), %d no-calls\n", s.GenomeSNPs, m.Format, m.Build, s.NoCalls)
 	if len(snap.Sources) == 0 {
-		fmt.Fprintln(stdout, "\nNo reference data yet. Run \"snpdex update\" to download ClinVar and ClinPGx.")
+		fmt.Fprintln(stdout, "\nNo reference data yet. Run \"snpdex update\" to download the reference data.")
 		return nil
 	}
 	for _, src := range snap.Sources {
 		fmt.Fprintf(stdout, "Source:    %s %s, %d records\n", src.Name, src.Version, src.Records)
 	}
-	fmt.Fprintf(stdout, "Findings:  %d (%d ClinVar, %d ClinPGx); %d pathogenic or likely pathogenic\n", s.Findings, s.ClinVar, s.ClinPGx, s.Attention)
+	fmt.Fprintf(stdout, "Findings:  %d (%d ClinVar, %d ClinPGx, %d GWAS Catalog); %d pathogenic or likely pathogenic\n", s.Findings, s.ClinVar, s.ClinPGx, s.GWAS, s.Attention)
 	if s.Check.Checked > 0 {
 		fmt.Fprintf(stdout, "Alleles:   %d of %d ClinVar sites have a base that ClinVar does not list\n", s.Check.Mismatches, s.Check.Checked)
+	}
+	if s.Check.GWASConverted+s.Check.GWASUnclear > 0 {
+		fmt.Fprintf(stdout, "Strand:    %d GWAS risk alleles converted from the minus strand; %d left out because your genotype cannot tell the strand\n",
+			s.Check.GWASConverted, s.Check.GWASUnclear)
 	}
 	if len(snap.Findings) == 0 || *top <= 0 {
 		return nil
@@ -345,6 +353,9 @@ func cmdStats(args []string, stdout, stderr io.Writer) error {
 		details := f.Summary
 		if f.Source == analysis.SourceClinPGx {
 			details = strings.Join(f.Drugs, ", ") + ": " + f.Summary
+		}
+		if f.Source == analysis.SourceGWAS {
+			details = f.Summary + " (p=" + f.PValue + ")"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", f.Source, f.RSID, clip(f.Gene, 14), f.Genotype, f.Label, clip(details, 70))
 	}

@@ -1,5 +1,6 @@
-// Command snpdex reads a consumer DNA raw data file and shows what ClinVar
-// and ClinPGx say about your variants, entirely on your own machine.
+// Command snpdex reads a consumer DNA raw data file and shows what ClinVar,
+// ClinPGx and the GWAS Catalog say about your variants, entirely on your own
+// machine.
 package main
 
 import (
@@ -17,7 +18,7 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
-const usage = `snpdex %s: explore your raw DNA data against ClinVar and ClinPGx, locally.
+const usage = `snpdex %s: explore your raw DNA data against ClinVar, ClinPGx and the GWAS Catalog, locally.
 
 Usage:
   snpdex <command> [flags]
@@ -26,7 +27,7 @@ Commands:
   serve        Start the web interface (default http://127.0.0.1:8080)
   import       Import a raw data file from 23andMe, AncestryDNA, MyHeritage or FamilyTreeDNA
   convert      Write a raw data file as a normalized, sorted TSV (rsid, chromosome, position, genotype)
-  update       Download ClinVar and ClinPGx, or import them from files
+  update       Download ClinVar, ClinPGx and the GWAS Catalog, or import them from files
   stats        Print a summary and your top findings
   healthcheck  Check a running server (for container health checks)
   version      Print the version

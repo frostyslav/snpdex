@@ -4,7 +4,8 @@ snpdex reads the raw data file from a consumer DNA test (23andMe, AncestryDNA,
 MyHeritage or FamilyTreeDNA) and shows which of your variants appear in
 [ClinVar](https://www.ncbi.nlm.nih.gov/clinvar/), NCBI's archive of clinically
 relevant variants, and what [ClinPGx](https://www.clinpgx.org/) (formerly
-PharmGKB) says about your genotypes and drug response. It runs on your own
+PharmGKB) says about your genotypes and drug response. It also lists
+trait associations from the [GWAS Catalog](https://www.ebi.ac.uk/gwas/). It runs on your own
 machine as a single binary with an embedded web interface. Your genome is never
 uploaded.
 
@@ -20,8 +21,9 @@ uploaded.
 - Imports raw data from 23andMe, AncestryDNA, MyHeritage and FamilyTreeDNA.
   The format, delimiter and column layout are detected from the content, and
   `.zip` and `.gz` downloads work as they are.
-- Downloads the GRCh37 release of ClinVar and the ClinPGx clinical annotations
-  in one step, about 200 MB, and checks ClinVar's MD5 checksum.
+- Downloads the GRCh37 release of ClinVar, the ClinPGx clinical annotations and
+  the GWAS Catalog associations in one step, about 300 MB, and checks ClinVar's
+  MD5 checksum.
 - **Health findings (ClinVar):** variants you carry that ClinVar classifies as
   pathogenic, likely pathogenic, conflicting with a pathogenic submission, risk
   factor, drug response or protective. Each shows the number of copies, the
@@ -30,6 +32,14 @@ uploaded.
 - **Medicine findings (ClinPGx):** the statement ClinPGx makes for your exact
   genotype, for example "Patients with the AG genotype may have…", with the
   drugs and the level of evidence from 1A to 4.
+- **Trait associations (GWAS Catalog):** variants in your file whose risk
+  allele you carry, from genome-wide association studies. snpdex keeps
+  associations with p < 5×10⁻⁸ that name one rsID and one risk allele. Studies
+  that report the same variant, allele and trait are merged into the strongest,
+  with the number of studies. Each shows the trait, the number of copies, the
+  p-value, the effect size and the study. These findings rank below ClinVar and
+  ClinPGx, ordered by p-value. A statistical link in a population is not a diagnosis, and one
+  variant usually shifts the odds only a little.
 - Checks the chip against ClinVar: when too many of your calls have a base that
   ClinVar does not list at that position, it warns that the file may use
   another strand or build.
@@ -38,13 +48,49 @@ uploaded.
   local [Ollama](https://ollama.com) model.
 
 Chip files, ClinVar and ClinPGx all report alleles on the plus strand, so
-snpdex compares alleles directly and never guesses a strand flip.
+snpdex compares their alleles directly. GWAS Catalog risk alleles need one more
+step; see [GWAS risk alleles and strand](#gwas-risk-alleles-and-strand).
+
+## GWAS risk alleles and strand
+
+The GWAS Catalog gives each risk allele as the study reported it. Most studies
+use the plus strand, which chip files use too: in a random sample of 274
+checked against dbSNP, 273 were on the plus strand. A study that used the
+minus strand reports the complementary base, for example T for A.
+
+The catalog has no list of each variant's alleles to check against. dbSNP has
+one, but it is a 1.6 GB download. snpdex therefore keeps the allele as
+reported in its database and decides the strand from your own call when it
+matches your genotype. With R the reported risk allele and C its complement
+(A and T, C and G), and assuming the site has two alleles:
+
+| Your call | What it means | What snpdex does |
+|---|---|---|
+| Contains R | Consistent with the plus strand. | Uses R as reported. |
+| Contains neither R nor C | You carry no risk allele on either strand. | No finding. |
+| Heterozygous and contains C, for example R = T and the call A/G | The site's two alleles are A and G, so T cannot be one of them: the study reported the minus strand. | Uses C, counts 1 copy and marks the finding "strand converted". |
+| Homozygous C/C, for example R = T and the call A/A | Either the site is A/T and you have no copies, or the study reported the minus strand and you have two. | Leaves the association out and counts it. |
+
+A converted finding shows both alleles: the risk allele on the plus strand and
+the allele the study reported. `snpdex stats` and the Traits tab report how
+many associations were converted and how many were left out.
+
+The rule was checked against ClinVar, which lists the plus-strand alleles of
+about 10,000 GWAS lead SNPs. Over every possible call at those sites, it gave
+29,450 correct results as reported, 254 correct conversions and no wrong
+results, and left out 1,623 calls as unclear.
+
+One case cannot be detected. At an A/T or C/G site both strands use the same
+two bases, so a minus-strand report looks like a plus-strand one, and a
+homozygous result there can be wrong. About 6% of GWAS lead SNPs are such
+sites. Heterozygous calls at these sites are always right, because one copy
+of either base is one copy of the risk allele.
 
 ## Quick start
 
 ```sh
 make build
-./bin/snpdex import ~/Downloads/genome_John_Doe.zip
+./bin/snpdex import ~/Downloads/genome_John_Doe.zip   # the .zip as downloaded, or the .txt/.csv inside it
 ./bin/snpdex update
 ./bin/snpdex serve
 ```
@@ -58,7 +104,7 @@ the reference data from the web interface.
 |---|---|
 | `snpdex serve` | Web interface. Listens on `127.0.0.1:8080` by default. |
 | `snpdex import FILE` | Imports a raw data file and reports no-calls, indels, duplicates and unreadable rows. |
-| `snpdex update` | Downloads ClinVar and ClinPGx. `--only clinvar` or `--only clinpgx` updates one; `--clinvar-file` and `--clinpgx-file` import local copies for offline use. |
+| `snpdex update` | Downloads ClinVar, ClinPGx and the GWAS Catalog. `--only clinvar`, `--only clinpgx` or `--only gwas` updates one; `--clinvar-file`, `--clinpgx-file` and `--gwas-file` import local copies for offline use. |
 | `snpdex stats` | Prints a summary and your most important findings. |
 | `snpdex convert FILE` | Writes the file as a sorted TSV: rsid, chromosome, position, genotype. |
 | `snpdex healthcheck` | Checks a running server. Used by the Docker health check. |
@@ -115,6 +161,61 @@ files publish the port on `127.0.0.1` only and run the server read-only with all
 capabilities dropped. Each compose file lists the environment variables you can
 set in its header.
 
+### Portainer
+
+Portainer cannot run one-off commands such as `docker compose run --rm import`,
+and the distroless image has no shell for its container console. Deploy only
+the server and use the web interface: drop your raw data file on the setup
+page, then click **Download** to fetch the reference data.
+
+1. Go to **Stacks → Add stack**, choose **Web editor** and paste:
+
+   ```yaml
+   services:
+     snpdex:
+       image: docker.io/frostyslav/snpdex:latest
+       ports:
+         - "8080:8080"
+       environment:
+         # The host names or IP addresses you open snpdex with, without the
+         # port. Other Host headers are rejected to block DNS rebinding.
+         SNPDEX_ALLOWED_HOSTS: "192.168.1.50,nas.local"
+         OLLAMA_URL: http://host.docker.internal:11434
+       extra_hosts:
+         - "host.docker.internal:host-gateway"
+       volumes:
+         - snpdex_data:/data
+       restart: unless-stopped
+       read_only: true
+       cap_drop: [ALL]
+       security_opt:
+         - no-new-privileges:true
+
+   volumes:
+     snpdex_data:
+   ```
+
+2. Deploy the stack and open `http://<host>:8080`.
+
+This differs from `docker-compose.yml` in three ways:
+
+- The port is published on all interfaces, because Portainer often manages
+  another machine, such as a NAS, that you reach over the network.
+- `SNPDEX_ALLOWED_HOSTS` must list the address you type in the browser.
+  Without it, snpdex answers "unexpected Host header" with status 403.
+- There is no `./input` bind mount. A relative path in a web-editor stack
+  points into Portainer's own data directory. Use an absolute host path if you
+  want to mount a folder.
+
+snpdex has no login. With the port open, anyone who can reach it can read your
+genome, so keep it on a network you trust or put it behind a reverse proxy
+with authentication.
+
+To build the image on the host instead of pulling it, choose **Repository** as
+the build method, point it at this repository and set the compose path to
+`docker-compose.build.yml`, with the same port and `SNPDEX_ALLOWED_HOSTS`
+changes.
+
 ## Privacy and security
 
 - The server listens on localhost by default and has no login. If you bind it
@@ -124,9 +225,9 @@ set in its header.
   rebinding attacks from web pages. Use `--allowed-host` to allow other names.
 - Cross-site requests that change state are rejected. A strict Content
   Security Policy is set, and the interface loads nothing from CDNs.
-- snpdex contacts only NCBI and ClinPGx, to download public files, and your
+- snpdex contacts only NCBI, ClinPGx and EMBL-EBI, to download public files, and your
   Ollama server if you use the AI features. Nothing about your genome is sent
-  to NCBI or ClinPGx. The interface says what is sent to Ollama.
+  to them. The interface says what is sent to Ollama.
 - Request logs record paths, never query strings, because searches can name
   genes.
 
@@ -141,6 +242,14 @@ snpdex contains no third-party data; it downloads it to your machine.
   [may not be sold](https://www.clinpgx.org/page/dataUsagePolicy). If you
   share exports that contain ClinPGx statements, keep the attribution and
   licence.
+- The **GWAS Catalog** is maintained by NHGRI-EBI under the
+  [EMBL-EBI terms of use](https://www.ebi.ac.uk/about/terms-of-use/). Please
+  cite it if you publish results
+  ([how](https://www.ebi.ac.uk/gwas/docs/about)). snpdex downloads the
+  ontology-annotated associations file from the
+  [GWAS Catalog FTP site](https://ftp.ebi.ac.uk/pub/databases/gwas/releases/latest/);
+  the download is about 75 MB and holds 1.2 million rows. Importing it needs
+  little memory, because rows go straight into the database.
 
 ## Development
 
@@ -155,7 +264,8 @@ Tests against the real releases are skipped unless you point them at
 downloaded files:
 
 ```sh
-SNPDEX_CLINVAR_VCF=clinvar.vcf.gz SNPDEX_CLINPGX_ZIP=clinicalAnnotations.zip go test ./...
+SNPDEX_CLINVAR_VCF=clinvar.vcf.gz SNPDEX_CLINPGX_ZIP=clinicalAnnotations.zip \
+SNPDEX_GWAS_ZIP=gwas-catalog-associations_ontology-annotated-full.zip go test ./...
 ```
 
 | Package | Responsibility |
@@ -163,6 +273,7 @@ SNPDEX_CLINVAR_VCF=clinvar.vcf.gz SNPDEX_CLINPGX_ZIP=clinicalAnnotations.zip go 
 | `internal/genome` | Parsing and normalizing raw data files |
 | `internal/clinvar` | Reading the ClinVar VCF and classifying records |
 | `internal/clinpgx` | Reading ClinPGx clinical annotations |
+| `internal/gwas` | Reading GWAS Catalog associations |
 | `internal/store` | SQLite database and cached findings |
 | `internal/update` | Downloading and importing the reference data |
 | `internal/analysis` | Matching, filters, sorting, statistics |

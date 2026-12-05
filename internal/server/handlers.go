@@ -107,10 +107,10 @@ func parseQuery(v url.Values) (query, error) {
 	f.Classes = v["class"]
 	f.Levels = v["level"]
 	switch src := v.Get("source"); src {
-	case "", analysis.SourceClinVar, analysis.SourceClinPGx:
+	case "", analysis.SourceClinVar, analysis.SourceClinPGx, analysis.SourceGWAS:
 		f.Source = src
 	default:
-		return q, errors.New("source must be clinvar or clinpgx")
+		return q, errors.New("source must be clinvar, clinpgx or gwas")
 	}
 	switch z := v.Get("zygosity"); z {
 	case "", "heterozygous", "homozygous":
@@ -315,8 +315,8 @@ func (s *Server) handleUpdateStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, src := range req.Sources {
-		if src != store.SourceClinVar && src != store.SourceClinPGx {
-			apiError(w, http.StatusBadRequest, "sources must be clinvar and/or clinpgx")
+		if src != store.SourceClinVar && src != store.SourceClinPGx && src != store.SourceGWAS {
+			apiError(w, http.StatusBadRequest, "sources must be clinvar, clinpgx and/or gwas")
 			return
 		}
 	}

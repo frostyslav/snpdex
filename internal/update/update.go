@@ -19,6 +19,7 @@ import (
 
 	"github.com/frostyslav/snpdex/internal/clinpgx"
 	"github.com/frostyslav/snpdex/internal/clinvar"
+	"github.com/frostyslav/snpdex/internal/gwas"
 	"github.com/frostyslav/snpdex/internal/store"
 )
 
@@ -27,10 +28,16 @@ import (
 const (
 	DefaultClinVarURL = "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh37/clinvar.vcf.gz"
 	DefaultClinPGxURL = "https://api.clinpgx.org/v1/download/file/data/clinicalAnnotations.zip"
+	DefaultGWASURL    = "https://ftp.ebi.ac.uk/pub/databases/gwas/releases/latest/gwas-catalog-associations_ontology-annotated-full.zip"
 )
 
-// maxClinPGx caps the ClinPGx download, which is about 1.2 MB.
-const maxClinPGx = 64 << 20
+// Download size limits, well above the current sizes. A download that grows
+// past its limit is stopped, so a wrong URL cannot fill the disk.
+const (
+	maxClinVar = 4 << 30  // about 200 MB
+	maxClinPGx = 64 << 20 // about 1.2 MB
+	maxGWAS    = 1 << 30  // about 75 MB
+)
 
 // Progress is a snapshot of a running update.
 type Progress struct {
@@ -53,9 +60,10 @@ type Done struct {
 
 // Options selects what to update. A file path skips the download.
 type Options struct {
-	Sources     []string // store.SourceClinVar, store.SourceClinPGx; empty means both
+	Sources     []string // store.SourceClinVar, store.SourceClinPGx, store.SourceGWAS; empty means all
 	ClinVarFile string
 	ClinPGxFile string
+	GWASFile    string
 }
 
 // Updater downloads and imports the reference data.
@@ -65,6 +73,7 @@ type Updater struct {
 	UserAgent  string
 	ClinVarURL string
 	ClinPGxURL string
+	GWASURL    string
 	TempDir    string // where downloads are kept until imported; must be writable
 
 	mu   sync.Mutex
@@ -80,6 +89,7 @@ func New(db *store.DB, userAgent, tempDir string) *Updater {
 		UserAgent:  userAgent,
 		ClinVarURL: DefaultClinVarURL,
 		ClinPGxURL: DefaultClinPGxURL,
+		GWASURL:    DefaultGWASURL,
 		TempDir:    tempDir,
 	}
 }
@@ -106,7 +116,7 @@ func (u *Updater) Run(ctx context.Context, opt Options, report func(Progress)) e
 
 	sources := opt.Sources
 	if len(sources) == 0 {
-		sources = []string{store.SourceClinVar, store.SourceClinPGx}
+		sources = []string{store.SourceClinVar, store.SourceClinPGx, store.SourceGWAS}
 	}
 	for _, src := range sources {
 		var d Done
@@ -116,8 +126,10 @@ func (u *Updater) Run(ctx context.Context, opt Options, report func(Progress)) e
 			d, err = u.clinVar(ctx, opt.ClinVarFile)
 		case store.SourceClinPGx:
 			d, err = u.clinPGx(ctx, opt.ClinPGxFile)
+		case store.SourceGWAS:
+			d, err = u.gwas(ctx, opt.GWASFile)
 		default:
-			err = fmt.Errorf("unknown source %q (want %s or %s)", src, store.SourceClinVar, store.SourceClinPGx)
+			err = fmt.Errorf("unknown source %q (want %s, %s or %s)", src, store.SourceClinVar, store.SourceClinPGx, store.SourceGWAS)
 		}
 		if err != nil {
 			state := "failed"
@@ -164,13 +176,20 @@ func (u *Updater) get(ctx context.Context, url string) (*http.Response, error) {
 	return res, nil
 }
 
-// download saves url to a temporary file and returns its path and MD5.
-func (u *Updater) download(ctx context.Context, source, url string) (string, string, error) {
+// errTooLarge reports a download that exceeded its limit.
+var errTooLarge = errors.New("the download is larger than expected; check the URL")
+
+// download saves url to a temporary file and returns its path and MD5. It
+// stops with an error once more than limit bytes arrive.
+func (u *Updater) download(ctx context.Context, source, url string, limit int64) (string, string, error) {
 	res, err := u.get(ctx, url)
 	if err != nil {
 		return "", "", err
 	}
 	defer func() { _ = res.Body.Close() }()
+	if res.ContentLength > limit {
+		return "", "", fmt.Errorf("%s: %w (%d bytes)", url, errTooLarge, res.ContentLength)
+	}
 	tmp, err := os.CreateTemp(u.TempDir, ".download-*")
 	if err != nil {
 		return "", "", err
@@ -184,7 +203,10 @@ func (u *Updater) download(ctx context.Context, source, url string) (string, str
 			u.set(func(p *Progress) { p.Bytes = n })
 		}
 	}}
-	_, err = io.Copy(io.MultiWriter(tmp, h), cr)
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(cr, limit+1))
+	if err == nil && n > limit {
+		err = errTooLarge
+	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
@@ -223,7 +245,7 @@ func (u *Updater) clinVar(ctx context.Context, file string) (Done, error) {
 			return Done{}, fmt.Errorf("fetching checksum: %w", err)
 		}
 		var got string
-		path, got, err = u.download(ctx, store.SourceClinVar, u.ClinVarURL)
+		path, got, err = u.download(ctx, store.SourceClinVar, u.ClinVarURL, maxClinVar)
 		if err != nil {
 			return Done{}, err
 		}
@@ -285,15 +307,10 @@ func (u *Updater) clinPGx(ctx context.Context, file string) (Done, error) {
 		data, err = os.ReadFile(file)
 	} else {
 		var path string
-		path, _, err = u.download(ctx, store.SourceClinPGx, u.ClinPGxURL)
+		path, _, err = u.download(ctx, store.SourceClinPGx, u.ClinPGxURL, maxClinPGx)
 		if err == nil {
 			defer func() { _ = os.Remove(path) }()
-			var fi os.FileInfo
-			if fi, err = os.Stat(path); err == nil && fi.Size() > maxClinPGx {
-				err = fmt.Errorf("download is %d bytes, larger than expected", fi.Size())
-			} else if err == nil {
-				data, err = os.ReadFile(path)
-			}
+			data, err = os.ReadFile(path)
 		}
 	}
 	if err != nil {
@@ -311,4 +328,51 @@ func (u *Updater) clinPGx(ctx context.Context, file string) (Done, error) {
 	}
 	u.set(func(p *Progress) { p.Records = n })
 	return Done{Source: store.SourceClinPGx, Version: rel.Created, Records: n}, nil
+}
+
+func (u *Updater) gwas(ctx context.Context, file string) (Done, error) {
+	src := store.SourceInfo{URL: u.GWASURL, UpdatedAt: time.Now()}
+	path := file
+	if path == "" {
+		var err error
+		path, _, err = u.download(ctx, store.SourceGWAS, u.GWASURL, maxGWAS)
+		if err != nil {
+			return Done{}, err
+		}
+		defer func() { _ = os.Remove(path) }()
+	} else {
+		src.URL = "file://" + filepath.Base(file)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return Done{}, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return Done{}, err
+	}
+	u.set(func(p *Progress) { p.Source, p.Step, p.Records = store.SourceGWAS, "importing", 0 })
+	kept := 0
+	n, err := u.DB.ReplaceGWAS(ctx, src, func(add func(*gwas.Association) error) (string, error) {
+		rel, err := gwas.ReadZip(f, fi.Size(), func(a *gwas.Association) error {
+			if kept++; kept%5000 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				u.set(func(p *Progress) { p.Records = kept })
+			}
+			return add(a)
+		})
+		if err != nil {
+			return "", err
+		}
+		src.Version = rel.Created
+		return rel.Created, nil
+	})
+	if err != nil {
+		return Done{}, err
+	}
+	u.set(func(p *Progress) { p.Records = n })
+	return Done{Source: store.SourceGWAS, Version: src.Version, Records: n}, nil
 }

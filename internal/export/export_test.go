@@ -20,6 +20,16 @@ func sample() []analysis.Finding {
 			ReviewStatus: "=HYPERLINK(\"http://evil\")", Stars: 3, Rare: false, URL: "https://www.ncbi.nlm.nih.gov/clinvar/variation/15333/"},
 		{Source: analysis.SourceClinPGx, RSID: "rs4244285", Gene: "CYP2C19", Chromosome: "10", Genotype: "A/G",
 			Label: "Level 1A", Drugs: []string{"clopidogrel"}, Summary: "-reduced response", URL: "https://example/1"},
+		{Source: analysis.SourceGWAS, RSID: "rs100", Gene: "MAPK10", Chromosome: "4", Genotype: "A/C", Label: "Association",
+			Summary: "breast carcinoma", RiskAllele: "C", PValue: "4E-12", Effect: "1.2 [1.1-1.3]", Studies: 2,
+			Citation: "Doe J, Nature, 2017", URL: "https://www.ebi.ac.uk/gwas/variants/rs100"},
+	}
+}
+
+func TestGWASDetailsMarkConvertedStrand(t *testing.T) {
+	f := analysis.Finding{Source: analysis.SourceGWAS, RiskAllele: "A", ReportedAllele: "T", Strand: "converted", PValue: "1E-9", Studies: 1}
+	if got := gwasDetails(&f); got != "risk allele A (reported as T on the minus strand), p=1E-9, 1 study" {
+		t.Errorf("details = %q", got)
 	}
 }
 
@@ -35,7 +45,7 @@ func TestWriteCSV(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recs) != 3 || len(recs[0]) != len(Header) {
+	if len(recs) != 4 || len(recs[0]) != len(Header) {
 		t.Fatalf("records = %d x %d", len(recs), len(recs[0]))
 	}
 	cv, pgx := recs[1], recs[2]
@@ -44,6 +54,11 @@ func TestWriteCSV(t *testing.T) {
 	}
 	if pgx[0] != "ClinPGx" || pgx[8] != "clopidogrel" || pgx[10] != "" || pgx[11] != "" {
 		t.Errorf("clinpgx row = %v", pgx)
+	}
+	gw := recs[3]
+	if gw[0] != "GWAS Catalog" || gw[8] != "breast carcinoma" || gw[10] != "" || gw[11] != "" ||
+		gw[9] != "risk allele C, p=4E-12, effect 1.2 [1.1-1.3], 2 studies; Doe J, Nature, 2017" {
+		t.Errorf("gwas row = %q", gw)
 	}
 	if !strings.HasPrefix(cv[9], "'=") || !strings.HasPrefix(pgx[9], "'-") {
 		t.Errorf("formula-like text not neutralized: %q %q", cv[9], pgx[9])
@@ -82,7 +97,7 @@ func TestWriteXLSXIsValid(t *testing.T) {
 		}
 		if f.Name == "xl/worksheets/sheet1.xml" {
 			s := string(data)
-			if !strings.Contains(s, "caf\u00e9 &lt;b&gt;&amp;") || !strings.Contains(s, `<v>5248232</v>`) || !strings.Contains(s, `ref="A1:M3"`) {
+			if !strings.Contains(s, "caf\u00e9 &lt;b&gt;&amp;") || !strings.Contains(s, `<v>5248232</v>`) || !strings.Contains(s, `ref="A1:M4"`) {
 				t.Errorf("sheet content wrong:\n%s", s)
 			}
 			if strings.Contains(s, "<f>") {

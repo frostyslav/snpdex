@@ -19,15 +19,16 @@ import (
 	"github.com/frostyslav/snpdex/internal/clinpgx"
 	"github.com/frostyslav/snpdex/internal/clinvar"
 	"github.com/frostyslav/snpdex/internal/genome"
+	"github.com/frostyslav/snpdex/internal/gwas"
 )
 
 // FileName is the database file inside the data directory.
 const FileName = "snpdex.db"
 
-// schemaVersion is stored in PRAGMA user_version.
-const schemaVersion = 1
-
-const schema = `
+// migrations create and upgrade the schema. Entry i upgrades a database whose
+// PRAGMA user_version is i, so a new database runs all of them. Never edit an
+// entry that has been released; append a new one.
+var migrations = []string{`
 CREATE TABLE meta (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -84,12 +85,44 @@ CREATE TABLE pgx_genotype (
 	function      TEXT NOT NULL,
 	PRIMARY KEY (annotation_id, genotype)
 ) WITHOUT ROWID;
-`
+`,
+	// 1: GWAS Catalog. The catalog lists an association once per study;
+	// gwas_association holds one row per variant, risk allele and trait, from
+	// the study with the smallest p-value, and gwas_study holds each study once.
+	`
+CREATE TABLE gwas_study (
+	accession TEXT PRIMARY KEY,
+	pubmed    TEXT NOT NULL,
+	author    TEXT NOT NULL,
+	journal   TEXT NOT NULL,
+	date      TEXT NOT NULL,
+	title     TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE gwas_association (
+	rsid      TEXT NOT NULL,
+	allele    TEXT NOT NULL,                -- risk allele as reported: A, C, G or T
+	trait     TEXT NOT NULL COLLATE NOCASE,
+	gene      TEXT NOT NULL,
+	p_value   TEXT NOT NULL,                -- as reported; may be below the float64 range
+	mlog_p    REAL NOT NULL,
+	effect    TEXT NOT NULL,
+	risk_af   REAL,                         -- NULL when not reported
+	accession TEXT NOT NULL REFERENCES gwas_study (accession),
+	studies   INTEGER NOT NULL,
+	PRIMARY KEY (rsid, allele, trait)
+) WITHOUT ROWID;
+`,
+}
+
+// schemaVersion is stored in PRAGMA user_version.
+var schemaVersion = len(migrations)
 
 // Source names.
 const (
 	SourceClinVar = "clinvar"
 	SourceClinPGx = "clinpgx"
+	SourceGWAS    = "gwas"
 )
 
 // SourceInfo describes one imported reference data set.
@@ -156,8 +189,10 @@ func (db *DB) migrate(ctx context.Context) error {
 		return fmt.Errorf("%s was created by a newer snpdex (schema %d, this version knows %d)", db.path, v, schemaVersion)
 	}
 	return db.tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, schema); err != nil {
-			return fmt.Errorf("creating schema: %w", err)
+		for i := v; i < schemaVersion; i++ {
+			if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
+				return fmt.Errorf("upgrading the schema to version %d: %w", i+1, err)
+			}
 		}
 		_, err := tx.ExecContext(ctx, "PRAGMA user_version = "+strconv.Itoa(schemaVersion))
 		return err
@@ -384,6 +419,115 @@ func (db *DB) ReplaceClinPGx(ctx context.Context, src SourceInfo, anns []clinpgx
 		return 0, err
 	}
 	return len(anns), nil
+}
+
+// ReplaceGWAS replaces all GWAS Catalog associations in one transaction. each
+// calls add for every row of the catalog and returns the release version,
+// which is only known once the file is read. Rows for the same variant, risk
+// allele and trait (ignoring case) are merged into the one with the smallest
+// p-value, with the number of distinct studies. It returns the number of
+// merged associations stored.
+func (db *DB) ReplaceGWAS(ctx context.Context, src SourceInfo, each func(add func(*gwas.Association) error) (string, error)) (int, error) {
+	n := 0
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		for _, q := range []string{
+			"DELETE FROM gwas_association",
+			"DELETE FROM gwas_study",
+			"DROP TABLE IF EXISTS temp.gwas_row",
+			`CREATE TEMP TABLE gwas_row (
+				rsid TEXT NOT NULL, allele TEXT NOT NULL, trait TEXT NOT NULL COLLATE NOCASE, gene TEXT NOT NULL,
+				p_value TEXT NOT NULL, mlog_p REAL NOT NULL, effect TEXT NOT NULL, risk_af REAL, accession TEXT NOT NULL)`,
+		} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return err
+			}
+		}
+		row, err := tx.PrepareContext(ctx, `INSERT INTO temp.gwas_row (rsid, allele, trait, gene, p_value, mlog_p, effect, risk_af, accession)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = row.Close() }()
+		study, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO gwas_study (accession, pubmed, author, journal, date, title)
+			VALUES (?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = study.Close() }()
+		version, err := each(func(a *gwas.Association) error {
+			var af any
+			if a.HasRiskAF {
+				af = a.RiskAF
+			}
+			if _, err := study.ExecContext(ctx, a.Accession, a.PubMed, a.Author, a.Journal, a.Date, a.Study); err != nil {
+				return err
+			}
+			_, err := row.ExecContext(ctx, a.RSID, a.Allele, a.Trait, a.Gene, a.PValue, a.MLogP, a.Effect, af, a.Accession)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO gwas_association
+			(rsid, allele, trait, gene, p_value, mlog_p, effect, risk_af, accession, studies)
+			SELECT r.rsid, r.allele, r.trait, r.gene, r.p_value, r.mlog_p, r.effect, r.risk_af, r.accession, c.studies
+			FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY rsid, allele, trait ORDER BY mlog_p DESC, accession) AS rank
+			      FROM temp.gwas_row) r
+			JOIN (SELECT rsid, allele, trait, COUNT(DISTINCT accession) AS studies
+			      FROM temp.gwas_row GROUP BY rsid, allele, trait) c
+			  ON c.rsid = r.rsid AND c.allele = r.allele AND c.trait = r.trait
+			WHERE r.rank = 1`)
+		if err != nil {
+			return fmt.Errorf("merging associations: %w", err)
+		}
+		merged, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		n = int(merged)
+		if _, err := tx.ExecContext(ctx, "DROP TABLE temp.gwas_row"); err != nil {
+			return err
+		}
+		src.Name, src.Records = SourceGWAS, n
+		if version != "" {
+			src.Version = version
+		}
+		if err := setSource(ctx, tx, src); err != nil {
+			return err
+		}
+		return bump(ctx, tx)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// GWASForGenome returns the merged GWAS Catalog associations at rsIDs present
+// in the genome, with the details of their strongest study.
+func (db *DB) GWASForGenome(ctx context.Context) ([]gwas.Association, error) {
+	rows, err := db.sql.QueryContext(ctx, `SELECT a.rsid, a.allele, a.trait, a.gene, a.p_value, a.mlog_p, a.effect, a.risk_af,
+		a.accession, a.studies, s.pubmed, s.author, s.journal, s.date, s.title
+		FROM gwas_association a
+		JOIN genome g ON g.rsid = a.rsid
+		JOIN gwas_study s ON s.accession = a.accession
+		ORDER BY a.rsid, a.allele, a.trait`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []gwas.Association
+	for rows.Next() {
+		var r gwas.Association
+		var af sql.NullFloat64
+		if err := rows.Scan(&r.RSID, &r.Allele, &r.Trait, &r.Gene, &r.PValue, &r.MLogP, &r.Effect, &af,
+			&r.Accession, &r.Studies, &r.PubMed, &r.Author, &r.Journal, &r.Date, &r.Study); err != nil {
+			return nil, err
+		}
+		r.RiskAF, r.HasRiskAF = af.Float64, af.Valid
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // ClinVarForGenome returns the ClinVar records at rsIDs present in the genome.

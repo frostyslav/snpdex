@@ -16,6 +16,7 @@ import (
 	"github.com/frostyslav/snpdex/internal/clinpgx"
 	"github.com/frostyslav/snpdex/internal/clinvar"
 	"github.com/frostyslav/snpdex/internal/genome"
+	"github.com/frostyslav/snpdex/internal/gwas"
 	"github.com/frostyslav/snpdex/internal/store"
 )
 
@@ -116,8 +117,8 @@ func TestFindingsFilteringPagingAndSorting(t *testing.T) {
 		t.Errorf("class filter: %+v", out)
 	}
 	getJSON(t, ts.URL+"/api/findings?min_stars=2", &out)
-	if out.Filtered != 2 {
-		t.Errorf("min stars keeps ClinPGx and the 3-star finding: %+v", out)
+	if out.Filtered != 1 || out.Findings[0].RSID != "rs334" {
+		t.Errorf("min stars limits to ClinVar findings with 2 or more stars: %+v", out)
 	}
 	getJSON(t, ts.URL+"/api/findings?q=clopidogrel", &out)
 	if out.Filtered != 1 {
@@ -131,6 +132,34 @@ func TestFindingsFilteringPagingAndSorting(t *testing.T) {
 		if code := getJSON(t, ts.URL+"/api/findings?"+bad, nil); code != 400 {
 			t.Errorf("%s: code %d, want 400", bad, code)
 		}
+	}
+}
+
+func TestGWASFindings(t *testing.T) {
+	s, ts := newTestServer(t, "")
+	assoc := gwas.Association{RSID: "rs429358", Gene: "APOE", Trait: "Alzheimer disease", Allele: "C", PValue: "1E-100", MLogP: 100,
+		Author: "Doe J", Journal: "Nature", Date: "2017-10-23", Accession: "GCST1"}
+	_, err := s.store.DB.ReplaceGWAS(context.Background(), store.SourceInfo{URL: "u", UpdatedAt: time.Now()},
+		func(add func(*gwas.Association) error) (string, error) { return "2026-11-18", add(&assoc) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.store.Invalidate()
+	var out findingsPage
+	if code := getJSON(t, ts.URL+"/api/findings?source=gwas", &out); code != 200 || out.Total != 4 || out.Filtered != 1 {
+		t.Fatalf("code=%d out=%+v", code, out)
+	}
+	f := out.Findings[0]
+	if f.Label != "Association" || f.Zygosity != "homozygous" || !strings.HasPrefix(f.ID, "gwas:") {
+		t.Errorf("finding = %+v", f)
+	}
+	if code := getJSON(t, ts.URL+"/api/findings/"+f.ID, nil); code != 200 {
+		t.Errorf("detail code = %d", code)
+	}
+	var all findingsPage
+	getJSON(t, ts.URL+"/api/findings", &all)
+	if all.Findings[len(all.Findings)-1].ID != f.ID {
+		t.Errorf("GWAS findings should rank last: %+v", all.Findings)
 	}
 }
 

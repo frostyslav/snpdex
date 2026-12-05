@@ -29,6 +29,7 @@ type Config struct {
 	UserAgent    string // sent when downloading reference data
 	ClinVarURL   string // overrides the default download location
 	ClinPGxURL   string
+	GWASURL      string
 	MaxUpload    int64    // largest accepted raw data upload, in bytes
 	Metrics      bool     // serve /metrics
 	AllowedHosts []string // extra Host header values to accept; "*" accepts any
@@ -76,6 +77,9 @@ func (s *Server) newUpdater() *update.Updater {
 	}
 	if s.cfg.ClinPGxURL != "" {
 		u.ClinPGxURL = s.cfg.ClinPGxURL
+	}
+	if s.cfg.GWASURL != "" {
+		u.GWASURL = s.cfg.GWASURL
 	}
 	return u
 }

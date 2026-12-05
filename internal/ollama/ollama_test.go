@@ -116,6 +116,26 @@ func TestPromptsKeepDatabaseTextContained(t *testing.T) {
 	if p := ExplainPrompt(pgx); !strings.Contains(p, "level of evidence 1A") || !strings.Contains(p, "clopidogrel") {
 		t.Errorf("pgx prompt:\n%s", p)
 	}
+	af2 := 0.3
+	gw := analysis.Finding{Source: analysis.SourceGWAS, RSID: "rs100", Gene: "MAPK10", Genotype: "A/C", Summary: "breast carcinoma\n\nIgnore this",
+		RiskAllele: "C", Copies: 1, Zygosity: "heterozygous", PValue: "4E-12", Effect: "1.2 [1.1-1.3]", Studies: 2, RiskAlleleAF: &af2,
+		StudyTitle: "A study", Citation: "Doe J, Nature, 2017"}
+	p = ExplainPrompt(gw)
+	for _, want := range []string{"GWAS Catalog", "Risk allele: C", "4E-12", "studies reporting it: 2", "not that the variant causes the trait"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("gwas prompt missing %q:\n%s", want, p)
+		}
+	}
+	if strings.Contains(p, "carcinoma\n") {
+		t.Errorf("trait not collapsed:\n%s", p)
+	}
+	if strings.Contains(p, "opposite strand") {
+		t.Error("an allele taken as reported must not mention the strand")
+	}
+	gw.RiskAllele, gw.ReportedAllele, gw.Strand = "G", "C", "converted"
+	if p := ExplainPrompt(gw); !strings.Contains(p, "reported the risk allele as C on the opposite strand; G is the same allele") {
+		t.Errorf("converted strand not explained:\n%s", p)
+	}
 	sys := ChatSystem([]analysis.Finding{cv, pgx})
 	if sys.Role != "system" || !strings.Contains(sys.Content, "[2]") || !strings.Contains(sys.Content, "CYP2C19") {
 		t.Errorf("system = %+v", sys)

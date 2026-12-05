@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 
 FROM gcr.io/distroless/static-debian13:nonroot
 LABEL org.opencontainers.image.title="snpdex" \
-      org.opencontainers.image.description="Explore your raw DNA data against ClinVar and ClinPGx, locally." \
+      org.opencontainers.image.description="Explore your raw DNA data against ClinVar, ClinPGx and the GWAS Catalog, locally." \
       org.opencontainers.image.source="https://github.com/frostyslav/snpdex" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=build /out/snpdex /usr/local/bin/snpdex

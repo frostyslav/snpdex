@@ -1,7 +1,7 @@
 # Builds the image locally from the Dockerfile.
 #   docker compose -f docker-compose.build.yml up -d --build
 #   docker compose -f docker-compose.build.yml run --rm import /input/genome.zip
-#   docker compose -f docker-compose.build.yml run --rm update      # download ClinVar and ClinPGx
+#   docker compose -f docker-compose.build.yml run --rm update      # download ClinVar, ClinPGx and the GWAS Catalog
 #
 # Environment variables (all optional):
 #   VERSION       version string embedded in the binary (default: dev)

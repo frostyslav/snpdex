@@ -8,6 +8,7 @@ import (
 	"github.com/frostyslav/snpdex/internal/clinpgx"
 	"github.com/frostyslav/snpdex/internal/clinvar"
 	"github.com/frostyslav/snpdex/internal/genome"
+	"github.com/frostyslav/snpdex/internal/gwas"
 )
 
 func testGenome(t *testing.T, rows ...string) *genome.Genome {
@@ -54,7 +55,7 @@ func TestClinVarZygosityAndMismatches(t *testing.T) {
 		rec(72, "rs7", "7", "A", "C", clinvar.DrugResponse, 1),
 		rec(8, "rs8", "8", "A", "G", clinvar.Pathogenic, 1), // not in the genome
 	}
-	fs, chk := Build(g, cv, nil)
+	fs, chk := Build(g, cv, nil, nil)
 	if got := ids(fs); got != "clinvar:1,clinvar:2,clinvar:6,clinvar:72" {
 		t.Fatalf("findings = %s", got)
 	}
@@ -89,7 +90,7 @@ func TestRareFlag(t *testing.T) {
 	common.MaxAF, common.HasAF = 0.2, true
 	rare.MaxAF, rare.HasAF = 0.00001, true
 	unknown := rec(3, "rs3", "1", "A", "G", clinvar.Pathogenic, 1)
-	fs, _ := Build(g, []clinvar.Record{common, rare, unknown}, nil)
+	fs, _ := Build(g, []clinvar.Record{common, rare, unknown}, nil, nil)
 	by := map[string]Finding{}
 	for _, f := range fs {
 		by[f.RSID] = f
@@ -115,7 +116,7 @@ func pgxAnnotation() clinpgx.Annotation {
 
 func TestClinPGxMatchesGenotype(t *testing.T) {
 	g := testGenome(t, "rs4244285\t10\t96541616\tAG")
-	fs, _ := Build(g, nil, []clinpgx.Annotation{pgxAnnotation()})
+	fs, _ := Build(g, nil, []clinpgx.Annotation{pgxAnnotation()}, nil)
 	if len(fs) != 1 {
 		t.Fatalf("findings = %d", len(fs))
 	}
@@ -125,7 +126,7 @@ func TestClinPGxMatchesGenotype(t *testing.T) {
 	}
 	// No-calls and genotypes without a statement produce nothing.
 	for _, gt := range []string{"--", "CC"} {
-		fs, _ := Build(testGenome(t, "rs4244285\t10\t1\t"+gt), nil, []clinpgx.Annotation{pgxAnnotation()})
+		fs, _ := Build(testGenome(t, "rs4244285\t10\t1\t"+gt), nil, []clinpgx.Annotation{pgxAnnotation()}, nil)
 		if len(fs) != 0 {
 			t.Errorf("%s: got %d findings", gt, len(fs))
 		}
@@ -139,7 +140,7 @@ func TestNoCallAndIndelCallsNeverMatch(t *testing.T) {
 		rec(2, "rs2", "1", "A", "G", clinvar.Pathogenic, 1),
 		rec(3, "rs3", "1", "A", "G", clinvar.Pathogenic, 1),
 	}
-	fs, chk := Build(g, cv, nil)
+	fs, chk := Build(g, cv, nil, nil)
 	if len(fs) != 0 || chk.Checked != 0 {
 		t.Errorf("findings=%v check=%+v", ids(fs), chk)
 	}
@@ -148,7 +149,7 @@ func TestNoCallAndIndelCallsNeverMatch(t *testing.T) {
 func TestFilter(t *testing.T) {
 	g := testGenome(t, "rs1\t1\t1\tAG", "rs2\t2\t2\tGG", "rs4244285\t10\t3\tAG")
 	cv := []clinvar.Record{rec(1, "rs1", "1", "A", "G", clinvar.Pathogenic, 3), rec(2, "rs2", "2", "A", "G", clinvar.Risk, 1)}
-	fs, _ := Build(g, cv, []clinpgx.Annotation{pgxAnnotation()})
+	fs, _ := Build(g, cv, []clinpgx.Annotation{pgxAnnotation()}, nil)
 	cases := []struct {
 		name string
 		f    Filter
@@ -156,11 +157,12 @@ func TestFilter(t *testing.T) {
 	}{
 		{"all", Filter{}, "clinpgx:10,clinvar:1,clinvar:2"},
 		{"source", Filter{Source: "clinpgx"}, "clinpgx:10"},
-		{"class", Filter{Classes: []string{"risk"}}, "clinpgx:10,clinvar:2"},
+		{"class limits to ClinVar", Filter{Classes: []string{"risk"}}, "clinvar:2"},
 		{"class and source", Filter{Source: "clinvar", Classes: []string{"risk"}}, "clinvar:2"},
-		{"level", Filter{Levels: []string{"3"}}, "clinvar:1,clinvar:2"},
-		{"stars", Filter{MinStars: 2}, "clinpgx:10,clinvar:1"},
-		{"zygosity", Filter{Zygosity: "homozygous"}, "clinpgx:10,clinvar:2"},
+		{"level limits to ClinPGx", Filter{Levels: []string{"1A"}}, "clinpgx:10"},
+		{"level with no match", Filter{Levels: []string{"3"}}, ""},
+		{"stars limit to ClinVar", Filter{MinStars: 2}, "clinvar:1"},
+		{"zygosity leaves out ClinPGx", Filter{Zygosity: "homozygous"}, "clinvar:2"},
 		{"chromosome", Filter{Chromosome: "2"}, "clinvar:2"},
 		{"query gene", Filter{Query: "cyp2c19"}, "clinpgx:10"},
 		{"query drug", Filter{Query: "CLOPIDOGREL"}, "clinpgx:10"},
@@ -176,7 +178,7 @@ func TestFilter(t *testing.T) {
 func TestSortAndSummarize(t *testing.T) {
 	g := testGenome(t, "rs1\t1\t1\tAG", "rs2\t2\t2\tGG", "rs4244285\t10\t3\tAG", "rs9\t9\t9\t--")
 	cv := []clinvar.Record{rec(1, "rs1", "1", "A", "G", clinvar.Pathogenic, 3), rec(2, "rs2", "2", "A", "G", clinvar.Risk, 1)}
-	fs, chk := Build(g, cv, []clinpgx.Annotation{pgxAnnotation()})
+	fs, chk := Build(g, cv, []clinpgx.Annotation{pgxAnnotation()}, nil)
 	if fs[0].RSID != "rs1" || fs[1].RSID != "rs4244285" {
 		t.Errorf("importance order: %s, %s", fs[0].RSID, fs[1].RSID)
 	}
@@ -197,5 +199,172 @@ func TestSortAndSummarize(t *testing.T) {
 	}
 	if got := strings.Join(Chromosomes(fs), ","); got != "1,2,10" {
 		t.Errorf("chromosomes = %s", got)
+	}
+}
+
+func gwasAssoc(rsid, allele, trait string, mlog float64) gwas.Association {
+	return gwas.Association{RSID: rsid, Gene: "G" + rsid, Trait: trait, Allele: allele, PValue: "1E-10", MLogP: mlog,
+		Effect: "1.2 [1.1-1.3]", RiskAF: 0.3, HasRiskAF: true, PubMed: "42", Author: "Doe J", Journal: "Nature",
+		Date: "2017-10-23", Study: "A study", Accession: "GCST1", Studies: 3}
+}
+
+// gwasByRSID indexes GWAS findings by rsID; each test uses one trait per rsID.
+func gwasByRSID(fs []Finding) map[string]Finding {
+	m := map[string]Finding{}
+	for _, f := range fs {
+		if f.Source == SourceGWAS {
+			m[f.RSID] = f
+		}
+	}
+	return m
+}
+
+func rsids(fs []Finding) string {
+	var out []string
+	for _, f := range fs {
+		out = append(out, f.RSID)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+func TestGWASFindings(t *testing.T) {
+	g := testGenome(t,
+		"rs1\t1\t1\tAG", // one copy of the risk allele G
+		"rs2\t2\t2\tGG", // two copies
+		"rs3\t3\t3\tAA", // does not carry the risk allele G
+		"rs4\t4\t4\t--", // no-call
+		"rs6\tX\t6\tG",  // male X call, doubled by the importer
+	)
+	gw := []gwas.Association{
+		gwasAssoc("rs1", "G", "height", 12),
+		gwasAssoc("rs2", "G", "asthma", 300),
+		gwasAssoc("rs3", "G", "height", 12),
+		gwasAssoc("rs4", "G", "height", 12),
+		gwasAssoc("rs5", "G", "height", 12), // not in the genome
+		gwasAssoc("rs6", "G", "height", 12),
+	}
+	fs, chk := Build(g, nil, nil, gw)
+	if got := rsids(fs); got != "rs1,rs2,rs6" {
+		t.Fatalf("findings = %s", got)
+	}
+	if chk.Checked != 0 || chk.GWASConverted != 0 || chk.GWASUnclear != 0 {
+		t.Errorf("check = %+v", chk)
+	}
+	by := gwasByRSID(fs)
+	f := by["rs1"]
+	if f.Source != SourceGWAS || f.Label != "Association" || f.Summary != "height" || f.Gene != "Grs1" || f.RiskAllele != "G" ||
+		f.ReportedAllele != "G" || f.Strand != "as reported" ||
+		f.Copies != 1 || f.Zygosity != "heterozygous" || f.Genotype != "A/G" || f.Studies != 3 || f.PValue != "1E-10" ||
+		f.Citation != "Doe J, Nature, 2017" || f.PubMedID != "42" || f.RiskAlleleAF == nil || *f.RiskAlleleAF != 0.3 ||
+		f.URL != "https://www.ebi.ac.uk/gwas/variants/rs1" || f.Chromosome != "1" {
+		t.Errorf("finding = %+v", f)
+	}
+	if by["rs2"].Zygosity != "homozygous" || by["rs6"].Zygosity != "homozygous or hemizygous" {
+		t.Errorf("zygosity: %q, %q", by["rs2"].Zygosity, by["rs6"].Zygosity)
+	}
+	if by["rs2"].Importance <= f.Importance {
+		t.Errorf("importance: %v vs %v", by["rs2"].Importance, f.Importance)
+	}
+}
+
+func TestGWASImportanceHasNoCap(t *testing.T) {
+	prev := gwasImportance(7.3)
+	for _, m := range []float64{8, 20, 100, 200, 300, 500, 1000} {
+		got := gwasImportance(m)
+		if got <= prev || got >= 0.8 {
+			t.Errorf("gwasImportance(%v) = %v, previous %v", m, got, prev)
+		}
+		prev = got
+	}
+}
+
+func TestGWASIDIsStable(t *testing.T) {
+	a, b := gwasAssoc("rs1", "G", "Body height", 12), gwasAssoc("rs1", "G", "body HEIGHT", 50)
+	if gwasID(&a) != gwasID(&b) || !strings.HasPrefix(gwasID(&a), "gwas:rs1-G-") {
+		t.Errorf("ids: %s, %s", gwasID(&a), gwasID(&b))
+	}
+	c := gwasAssoc("rs1", "G", "asthma", 12)
+	if gwasID(&a) == gwasID(&c) {
+		t.Error("different traits must have different ids")
+	}
+}
+
+// The catalog reports some risk alleles on the minus strand. A heterozygous
+// call shows the site's two alleles, which tells the strand.
+func TestGWASStrand(t *testing.T) {
+	g := testGenome(t,
+		"rs1\t1\t1\tAG", // reported T: not A or G, so minus strand; T is A on the plus strand, one copy
+		"rs2\t2\t2\tAA", // reported T: an A/T site with no copies, or two copies on the minus strand; unclear
+		"rs3\t3\t3\tCG", // reported G: in the call, taken as reported, even though C/G sites are ambiguous
+		"rs4\t4\t4\tCC", // reported T: complement A is not in the call, no copies either way
+		"rs5\t5\t5\tAT", // reported A at an A/T site: one copy whichever the strand
+	)
+	gw := []gwas.Association{
+		gwasAssoc("rs1", "T", "height", 12),
+		gwasAssoc("rs2", "T", "height", 12),
+		gwasAssoc("rs3", "G", "height", 12),
+		gwasAssoc("rs4", "T", "height", 12),
+		gwasAssoc("rs5", "A", "height", 12),
+	}
+	fs, chk := Build(g, nil, nil, gw)
+	if got := rsids(fs); got != "rs1,rs3,rs5" {
+		t.Fatalf("findings = %s", got)
+	}
+	if chk.GWASConverted != 1 || chk.GWASUnclear != 1 {
+		t.Errorf("check = %+v", chk)
+	}
+	by := gwasByRSID(fs)
+	if f := by["rs1"]; f.RiskAllele != "A" || f.ReportedAllele != "T" || f.Strand != "converted" || f.Copies != 1 {
+		t.Errorf("converted = %+v", f)
+	}
+	if f := by["rs3"]; f.RiskAllele != "G" || f.Strand != "as reported" || f.Copies != 1 {
+		t.Errorf("rs3 = %+v", f)
+	}
+	// The ID keeps the reported allele, so it does not depend on the genome.
+	a := gwasAssoc("rs1", "T", "height", 12)
+	if by["rs1"].ID != gwasID(&a) {
+		t.Errorf("id = %s", by["rs1"].ID)
+	}
+}
+
+func TestGWASRanksBelowOtherSources(t *testing.T) {
+	g := testGenome(t, "rs1\t1\t1\tAG", "rs2\t2\t2\tGG", "rs4244285\t10\t3\tAG")
+	cv := []clinvar.Record{rec(2, "rs2", "2", "A", "G", clinvar.Other, 0)}
+	gw := []gwas.Association{gwasAssoc("rs1", "G", "height", 4000)}
+	fs, _ := Build(g, cv, []clinpgx.Annotation{pgxAnnotation()}, gw)
+	if len(fs) != 3 || fs[2].Source != SourceGWAS {
+		t.Fatalf("order = %v", ids(fs))
+	}
+}
+
+func TestFilterWithGWAS(t *testing.T) {
+	g := testGenome(t, "rs1\t1\t1\tAG", "rs2\t2\t2\tGG", "rs4244285\t10\t3\tAG")
+	cv := []clinvar.Record{rec(2, "rs2", "2", "A", "G", clinvar.Risk, 1)}
+	gw := []gwas.Association{gwasAssoc("rs1", "G", "Body height", 12)}
+	fs, _ := Build(g, cv, []clinpgx.Annotation{pgxAnnotation()}, gw)
+	cases := []struct {
+		name string
+		f    Filter
+		want string
+	}{
+		{"source", Filter{Source: "gwas"}, "rs1"},
+		{"class limits to ClinVar", Filter{Classes: []string{"risk"}}, "rs2"},
+		{"class with no match", Filter{Classes: []string{"pathogenic"}}, ""},
+		{"level limits to ClinPGx", Filter{Levels: []string{"1A"}}, "rs4244285"},
+		{"class and level together", Filter{Classes: []string{"risk"}, Levels: []string{"1A"}}, "rs2,rs4244285"},
+		{"stars limit to ClinVar", Filter{MinStars: 1}, "rs2"},
+		{"zygosity heterozygous", Filter{Zygosity: "heterozygous"}, "rs1"},
+		{"zygosity homozygous", Filter{Zygosity: "homozygous"}, "rs2"},
+		{"hide rare keeps the rest", Filter{HideRare: true}, "rs1,rs4244285"},
+		{"query trait", Filter{Query: "body HEIGHT"}, "rs1"},
+	}
+	for _, c := range cases {
+		if got := rsids(c.f.Apply(fs)); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+	if s := Summarize(fs, g, Check{}); s.GWAS != 1 || s.ClinVar != 1 || s.ClinPGx != 1 || s.Findings != 3 {
+		t.Errorf("stats = %+v", s)
 	}
 }

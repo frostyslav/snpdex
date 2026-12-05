@@ -1,12 +1,16 @@
 // Package analysis compares a genome with the reference data and produces
-// findings: ClinVar variants the person carries and ClinPGx statements that
-// apply to the person's genotype.
+// findings: ClinVar variants the person carries, ClinPGx statements that
+// apply to the person's genotype, and GWAS Catalog associations whose risk
+// allele the person carries.
 //
 // Chip files, ClinVar and ClinPGx all report alleles on the plus strand, so
-// alleles are compared directly, without strand flipping.
+// their alleles are compared directly. The GWAS Catalog gives the risk allele
+// as each study reported it, which is occasionally the minus strand; see
+// gwasStrand for how that is detected and converted.
 package analysis
 
 import (
+	"hash/fnv"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,12 +18,14 @@ import (
 	"github.com/frostyslav/snpdex/internal/clinpgx"
 	"github.com/frostyslav/snpdex/internal/clinvar"
 	"github.com/frostyslav/snpdex/internal/genome"
+	"github.com/frostyslav/snpdex/internal/gwas"
 )
 
 // Source names, as used in findings and filters.
 const (
 	SourceClinVar = "clinvar"
 	SourceClinPGx = "clinpgx"
+	SourceGWAS    = "gwas"
 )
 
 // RareAF is the allele frequency below which a variant counts as rare. Chip
@@ -34,7 +40,7 @@ type OtherGenotype struct {
 
 // Finding is one result shown to the user.
 type Finding struct {
-	ID         string `json:"id"` // "clinvar:15333" or "clinpgx:1449309937"
+	ID         string `json:"id"` // "clinvar:15333", "clinpgx:1449309937" or "gwas:rs123-A-1f2e3d4c5b6a7980"
 	Source     string `json:"source"`
 	RSID       string `json:"rsid"`
 	Gene       string `json:"gene"`
@@ -44,8 +50,8 @@ type Finding struct {
 	// Importance orders findings: higher is more important. It combines the
 	// ClinVar classification and review stars, or the ClinPGx evidence level.
 	Importance float64 `json:"importance"`
-	Label      string  `json:"label"`   // "Pathogenic", "Drug response", "Level 1A", ...
-	Summary    string  `json:"summary"` // conditions, or the ClinPGx statement
+	Label      string  `json:"label"`   // "Pathogenic", "Drug response", "Level 1A", "Association", ...
+	Summary    string  `json:"summary"` // conditions, the ClinPGx statement, or the GWAS trait
 
 	// ClinVar
 	Class        string   `json:"class,omitempty"`
@@ -66,6 +72,19 @@ type Finding struct {
 	Drugs      []string        `json:"drugs,omitempty"`
 	Phenotypes []string        `json:"phenotypes,omitempty"`
 	Others     []OtherGenotype `json:"others,omitempty"`
+	// GWAS Catalog. Copies and Zygosity count the risk allele, which is on the
+	// plus strand. ReportedAllele is the allele as the study reported it; it
+	// differs from RiskAllele when Strand is "converted".
+	RiskAllele     string   `json:"risk_allele,omitempty"`
+	ReportedAllele string   `json:"reported_allele,omitempty"`
+	Strand         string   `json:"strand,omitempty"` // "as reported" or "converted"
+	PValue         string   `json:"p_value,omitempty"`
+	Effect         string   `json:"effect,omitempty"`
+	RiskAlleleAF   *float64 `json:"risk_allele_freq,omitempty"`
+	Studies        int      `json:"studies,omitempty"`
+	Citation       string   `json:"citation,omitempty"`
+	StudyTitle     string   `json:"study_title,omitempty"`
+	PubMedID       string   `json:"pubmed_id,omitempty"`
 
 	URL string `json:"url"`
 }
@@ -77,6 +96,11 @@ type Finding struct {
 type Check struct {
 	Checked    int `json:"checked"`
 	Mismatches int `json:"mismatches"`
+	// GWASConverted counts GWAS associations whose risk allele was reported
+	// on the minus strand and converted. GWASUnclear counts associations left
+	// out because the strand could not be told from the genotype.
+	GWASConverted int `json:"gwas_converted"`
+	GWASUnclear   int `json:"gwas_unclear"`
 }
 
 func callable(c genome.Call) bool {
@@ -118,13 +142,81 @@ func levelImportance(level string) float64 {
 	return 1.2
 }
 
+// gwasImportance ranks GWAS associations below every ClinVar and ClinPGx
+// finding (which start at 1), by significance. It grows with -log10(p) without
+// a cap, so p = 1E-300 still ranks above 1E-200, and stays below 0.8.
+func gwasImportance(mlogP float64) float64 {
+	m := max(mlogP, 0)
+	return 0.3 + 0.5*m/(m+20)
+}
+
+// gwasID identifies an association across updates: the rsID, the allele as
+// reported and a hash of the trait.
+func gwasID(a *gwas.Association) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strings.ToLower(a.Trait))) // writing to a hash cannot fail
+	return "gwas:" + a.RSID + "-" + a.Allele + "-" + strconv.FormatUint(h.Sum64(), 16)
+}
+
+func complementBase(b byte) byte {
+	switch b {
+	case 'A':
+		return 'T'
+	case 'T':
+		return 'A'
+	case 'C':
+		return 'G'
+	case 'G':
+		return 'C'
+	}
+	return b
+}
+
+// Strand outcomes of a GWAS risk allele.
+const (
+	strandAsReported = "as reported"
+	strandConverted  = "converted"
+	strandUnclear    = "unclear"
+)
+
+// gwasStrand decides which plus-strand allele a reported GWAS risk allele r
+// stands for, using the person's call, the only plus-strand evidence
+// available for most GWAS variants. Sites are assumed to have two alleles.
+//
+//   - The call contains r: r is taken as reported. (At an A/T or C/G site a
+//     minus-strand report cannot be detected; no data here can tell.)
+//   - The call contains neither r nor its complement: no copies either way.
+//   - The call is heterozygous with the complement of r, for example r = T
+//     and the call A/G: the site's alleles are A and G, so T cannot be one
+//     of them, and the study reported the minus strand. The risk allele is A.
+//   - The call is homozygous for the complement, for example r = T and A/A:
+//     either the site is A/T and the person has no copies, or the report was
+//     on the minus strand and the person has two. That is left out.
+func gwasStrand(call genome.Call, r byte) (allele byte, strand string) {
+	c := complementBase(r)
+	switch {
+	case call.A1 == r || call.A2 == r:
+		return r, strandAsReported
+	case call.A1 != c && call.A2 != c:
+		return r, strandAsReported
+	case call.A1 != call.A2:
+		return c, strandConverted
+	}
+	return 0, strandUnclear
+}
+
+func gwasURL(rsid string) string {
+	return "https://www.ebi.ac.uk/gwas/variants/" + rsid
+}
+
 func clinvarURL(id int64) string {
 	return "https://www.ncbi.nlm.nih.gov/clinvar/variation/" + strconv.FormatInt(id, 10) + "/"
 }
 
-// Build matches the genome against ClinVar records and ClinPGx annotations.
-// The findings are sorted by importance, highest first.
-func Build(g *genome.Genome, cv []clinvar.Record, pgx []clinpgx.Annotation) ([]Finding, Check) {
+// Build matches the genome against ClinVar records, ClinPGx annotations and
+// GWAS Catalog associations. The findings are sorted by importance, highest
+// first.
+func Build(g *genome.Genome, cv []clinvar.Record, pgx []clinpgx.Annotation, gw []gwas.Association) ([]Finding, Check) {
 	var out []Finding
 	var chk Check
 	if g.Len() == 0 {
@@ -203,8 +295,88 @@ func Build(g *genome.Genome, cv []clinvar.Record, pgx []clinpgx.Annotation) ([]F
 			URL:        a.URL,
 		})
 	}
+	for i := range gw {
+		a := &gw[i]
+		call, ok := g.Lookup(a.RSID)
+		if !ok || !callable(call) || len(a.Allele) != 1 {
+			continue
+		}
+		allele, strand := gwasStrand(call, a.Allele[0])
+		if strand == strandUnclear {
+			chk.GWASUnclear++
+			continue
+		}
+		copies := 0
+		for _, b := range []byte{call.A1, call.A2} {
+			if b == allele {
+				copies++
+			}
+		}
+		if copies == 0 {
+			continue
+		}
+		if strand == strandConverted {
+			chk.GWASConverted++
+		}
+		out = append(out, gwasFinding(call, a, string(allele), strand, copies))
+	}
 	Sort(out, "importance", true)
 	return out, chk
+}
+
+func gwasFinding(call genome.Call, a *gwas.Association, allele, strand string, copies int) Finding {
+	f := Finding{
+		ID:             gwasID(a),
+		Source:         SourceGWAS,
+		RSID:           a.RSID,
+		Gene:           a.Gene,
+		Chromosome:     call.Chrom,
+		Position:       call.Pos,
+		Genotype:       call.Genotype(),
+		Importance:     gwasImportance(a.MLogP),
+		Label:          "Association",
+		Summary:        a.Trait,
+		Copies:         copies,
+		Zygosity:       zygosity(copies, call.Chrom),
+		RiskAllele:     allele,
+		ReportedAllele: a.Allele,
+		Strand:         strand,
+		PValue:         a.PValue,
+		Effect:         a.Effect,
+		Studies:        a.Studies,
+		Citation:       citation(a),
+		StudyTitle:     a.Study,
+		PubMedID:       a.PubMed,
+		URL:            gwasURL(a.RSID),
+	}
+	if a.HasRiskAF {
+		af := a.RiskAF
+		f.RiskAlleleAF = &af
+	}
+	return f
+}
+
+// citation formats "Author, Journal, 2017".
+func citation(a *gwas.Association) string {
+	var parts []string
+	for _, p := range []string{a.Author, a.Journal, strings.SplitN(a.Date, "-", 2)[0]} {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// zygosity describes copies of an allele: 1 or 2.
+func zygosity(copies int, chrom string) string {
+	switch {
+	case copies == 1:
+		return "heterozygous"
+	case chrom == "X" || chrom == "Y" || chrom == "MT":
+		// Chips report one allele here for males, and the importer doubles it.
+		return "homozygous or hemizygous"
+	}
+	return "homozygous"
 }
 
 func clinvarFinding(call genome.Call, r *clinvar.Record, copies int) Finding {
@@ -234,26 +406,23 @@ func clinvarFinding(call genome.Call, r *clinvar.Record, copies int) Finding {
 		af := r.MaxAF
 		f.AlleleFreq = &af
 	}
-	switch {
-	case copies == 1:
-		f.Zygosity = "heterozygous"
-	case call.Chrom == "X" || call.Chrom == "Y" || call.Chrom == "MT":
-		// Chips report one allele here for males, and the importer doubles it.
-		f.Zygosity = "homozygous or hemizygous"
-	default:
-		f.Zygosity = "homozygous"
-	}
+	f.Zygosity = zygosity(copies, call.Chrom)
 	return f
 }
 
 // Filter selects findings. The zero value selects everything.
+//
+// A filter that only applies to some sources also limits the result to those
+// sources: choosing ClinVar classes shows ClinVar findings, choosing ClinPGx
+// levels shows ClinPGx findings, and choosing both shows both kinds. Hiding
+// rare variants removes rare ClinVar findings and leaves the rest.
 type Filter struct {
 	Query      string   // case-insensitive match on rsID, gene, summary, conditions, drugs
-	Source     string   // "clinvar" or "clinpgx"
-	Classes    []string // ClinVar classes; ClinPGx findings pass
-	Levels     []string // ClinPGx levels; ClinVar findings pass
-	MinStars   int      // ClinVar only
-	Zygosity   string   // "heterozygous" or "homozygous" (includes hemizygous); ClinVar only
+	Source     string   // "clinvar", "clinpgx" or "gwas"
+	Classes    []string // ClinVar classes
+	Levels     []string // ClinPGx levels
+	MinStars   int      // ClinVar review stars
+	Zygosity   string   // "heterozygous" or "homozygous" (includes hemizygous); ClinVar and GWAS
 	Chromosome string
 	HideRare   bool // hide ClinVar findings of rare variants
 }
@@ -276,17 +445,22 @@ func (f Filter) Apply(in []Finding) []Finding {
 	out := make([]Finding, 0, len(in))
 	for i := range in {
 		x := &in[i]
-		cv := x.Source == SourceClinVar
+		cv, pgx := x.Source == SourceClinVar, x.Source == SourceClinPGx
+		// Classes and levels select from their own source; together they
+		// select from both.
+		if classes != nil || levels != nil {
+			inClass := cv && classes != nil && classes[x.Class]
+			inLevel := pgx && levels != nil && levels[x.Level]
+			if !inClass && !inLevel {
+				continue
+			}
+		}
 		switch {
 		case f.Source != "" && x.Source != f.Source:
 			continue
-		case classes != nil && cv && !classes[x.Class]:
+		case f.MinStars > 0 && (!cv || x.Stars < f.MinStars):
 			continue
-		case levels != nil && !cv && !levels[x.Level]:
-			continue
-		case f.MinStars > 0 && cv && x.Stars < f.MinStars:
-			continue
-		case f.Zygosity != "" && cv && !strings.HasPrefix(x.Zygosity, f.Zygosity):
+		case f.Zygosity != "" && (pgx || !strings.HasPrefix(x.Zygosity, f.Zygosity)):
 			continue
 		case f.Chromosome != "" && !strings.EqualFold(x.Chromosome, f.Chromosome):
 			continue
@@ -385,6 +559,7 @@ type Stats struct {
 	Findings   int     `json:"findings"`
 	ClinVar    int     `json:"clinvar"`
 	ClinPGx    int     `json:"clinpgx"`
+	GWAS       int     `json:"gwas"`
 	Attention  int     `json:"attention"` // pathogenic or likely pathogenic
 	Classes    []Count `json:"classes"`
 	Levels     []Count `json:"levels"`
@@ -403,15 +578,18 @@ func Summarize(fs []Finding, g *genome.Genome, chk Check) Stats {
 	}
 	classes, levels := map[string]int{}, map[string]int{}
 	for i := range fs {
-		if fs[i].Source == SourceClinVar {
+		switch fs[i].Source {
+		case SourceClinVar:
 			s.ClinVar++
 			classes[fs[i].Class]++
 			if fs[i].Class == string(clinvar.Pathogenic) || fs[i].Class == string(clinvar.LikelyPathogenic) {
 				s.Attention++
 			}
-		} else {
+		case SourceClinPGx:
 			s.ClinPGx++
 			levels[fs[i].Level]++
+		default:
+			s.GWAS++
 		}
 	}
 	for _, c := range clinvar.Classes {
