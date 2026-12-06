@@ -16,6 +16,7 @@ import (
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
 
+	"github.com/frostyslav/snpdex/internal/catalog"
 	"github.com/frostyslav/snpdex/internal/clinpgx"
 	"github.com/frostyslav/snpdex/internal/clinvar"
 	"github.com/frostyslav/snpdex/internal/genome"
@@ -113,6 +114,32 @@ CREATE TABLE gwas_association (
 	PRIMARY KEY (rsid, allele, trait)
 ) WITHOUT ROWID;
 `,
+	// 2: catalogues that add detail to the findings. condition_ids holds the
+	// database IDs of each ClinVar condition (JSON array of arrays); it is empty
+	// for records imported before this migration until ClinVar is downloaded again.
+	`
+ALTER TABLE clinvar ADD COLUMN condition_ids TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE trait_category (
+	trait    TEXT NOT NULL COLLATE NOCASE,
+	category TEXT NOT NULL,
+	PRIMARY KEY (trait, category)
+) WITHOUT ROWID;
+CREATE TABLE inheritance (
+	cui  TEXT NOT NULL, -- MedGen concept ID of the condition
+	mode TEXT NOT NULL, -- AD, AR, XLD, XLR, XL, YL or MT
+	PRIMARY KEY (cui, mode)
+) WITHOUT ROWID;
+CREATE TABLE clingen_validity (
+	gene           TEXT NOT NULL,
+	mondo          TEXT NOT NULL,
+	disease        TEXT NOT NULL,
+	moi            TEXT NOT NULL,
+	classification TEXT NOT NULL,
+	url            TEXT NOT NULL,
+	date           TEXT NOT NULL,
+	PRIMARY KEY (gene, mondo)
+) WITHOUT ROWID;
+`,
 }
 
 // schemaVersion is stored in PRAGMA user_version.
@@ -120,9 +147,12 @@ var schemaVersion = len(migrations)
 
 // Source names.
 const (
-	SourceClinVar = "clinvar"
-	SourceClinPGx = "clinpgx"
-	SourceGWAS    = "gwas"
+	SourceClinVar = catalog.ClinVar
+	SourceClinPGx = catalog.ClinPGx
+	SourceGWAS    = catalog.GWAS
+	SourceEFO     = catalog.EFO
+	SourceMedGen  = catalog.MedGen
+	SourceClinGen = catalog.ClinGen
 )
 
 // SourceInfo describes one imported reference data set.
@@ -330,6 +360,20 @@ func mustJSON(v []string) string {
 	return string(b)
 }
 
+func mustJSON2(v [][]string) string {
+	if v == nil {
+		v = [][]string{}
+	}
+	b, _ := json.Marshal(v) // marshaling a [][]string cannot fail
+	return string(b)
+}
+
+func fromJSON2(s string) [][]string {
+	var v [][]string
+	_ = json.Unmarshal([]byte(s), &v) // see fromJSON
+	return v
+}
+
 func fromJSON(s string) []string {
 	var v []string
 	_ = json.Unmarshal([]byte(s), &v) // written by mustJSON; an empty list on damage is fine
@@ -347,7 +391,7 @@ func (db *DB) ReplaceClinVar(ctx context.Context, src SourceInfo, each func(add 
 			return err
 		}
 		stmt, err := tx.PrepareContext(ctx, `INSERT OR REPLACE INTO clinvar (variation_id, rsid, chrom, pos, ref, alt, genes,
-			significance, class, review_status, stars, conditions, max_af) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+			significance, class, review_status, stars, conditions, condition_ids, max_af) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 		if err != nil {
 			return err
 		}
@@ -358,7 +402,7 @@ func (db *DB) ReplaceClinVar(ctx context.Context, src SourceInfo, each func(add 
 				af = r.MaxAF
 			}
 			if _, err := stmt.ExecContext(ctx, r.VariationID, r.RSID, r.Chrom, r.Pos, r.Ref, r.Alt, mustJSON(r.Genes),
-				r.Significance, string(r.Class), r.ReviewStatus, r.Stars, mustJSON(r.Conditions), af); err != nil {
+				r.Significance, string(r.Class), r.ReviewStatus, r.Stars, mustJSON(r.Conditions), mustJSON2(r.ConditionIDs), af); err != nil {
 				return err
 			}
 			n++
@@ -533,7 +577,7 @@ func (db *DB) GWASForGenome(ctx context.Context) ([]gwas.Association, error) {
 // ClinVarForGenome returns the ClinVar records at rsIDs present in the genome.
 func (db *DB) ClinVarForGenome(ctx context.Context) ([]clinvar.Record, error) {
 	rows, err := db.sql.QueryContext(ctx, `SELECT c.variation_id, c.rsid, c.chrom, c.pos, c.ref, c.alt, c.genes, c.significance,
-		c.class, c.review_status, c.stars, c.conditions, c.max_af
+		c.class, c.review_status, c.stars, c.conditions, c.condition_ids, c.max_af
 		FROM clinvar c JOIN genome g ON g.rsid = c.rsid ORDER BY c.rsid, c.variation_id`)
 	if err != nil {
 		return nil, err
@@ -542,13 +586,14 @@ func (db *DB) ClinVarForGenome(ctx context.Context) ([]clinvar.Record, error) {
 	var out []clinvar.Record
 	for rows.Next() {
 		var r clinvar.Record
-		var genes, conds, class string
+		var genes, conds, condIDs, class string
 		var af sql.NullFloat64
 		if err := rows.Scan(&r.VariationID, &r.RSID, &r.Chrom, &r.Pos, &r.Ref, &r.Alt, &genes, &r.Significance,
-			&class, &r.ReviewStatus, &r.Stars, &conds, &af); err != nil {
+			&class, &r.ReviewStatus, &r.Stars, &conds, &condIDs, &af); err != nil {
 			return nil, err
 		}
 		r.Genes, r.Conditions, r.Class = fromJSON(genes), fromJSON(conds), clinvar.Class(class)
+		r.ConditionIDs = fromJSON2(condIDs)
 		r.MaxAF, r.HasAF = af.Float64, af.Valid
 		out = append(out, r)
 	}

@@ -130,3 +130,23 @@ func TestStars(t *testing.T) {
 		}
 	}
 }
+
+func TestConditionIDs(t *testing.T) {
+	names, ids := conditions(
+		"Retinitis_pigmentosa|not_specified|Retinitis_pigmentosa|Usher_syndrome",
+		"MONDO:MONDO:0019200,MedGen:C0035334,OMIM:268000|MedGen:CN169374|MedGen:C0035334|MedGen:C0271097")
+	if strings.Join(names, ";") != "Retinitis pigmentosa;Usher syndrome" {
+		t.Fatalf("names = %v", names)
+	}
+	if len(ids) != 2 || strings.Join(ids[0], " ") != "MONDO:MONDO:0019200 MedGen:C0035334 OMIM:268000" || strings.Join(ids[1], " ") != "MedGen:C0271097" {
+		t.Errorf("ids = %v", ids)
+	}
+	// Lists that do not line up give names without IDs, never wrong IDs.
+	names, ids = conditions("A|B", "MedGen:C1")
+	if len(names) != 2 || len(ids) != 2 || ids[0] != nil || ids[1] != nil {
+		t.Errorf("misaligned: %v %v", names, ids)
+	}
+	if names, ids = conditions("", ""); len(names) != 0 || len(ids) != 0 {
+		t.Errorf("empty: %v %v", names, ids)
+	}
+}

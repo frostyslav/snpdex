@@ -292,7 +292,7 @@ func TestUpdateEndpoint(t *testing.T) {
 	// Point the updater at a server that fails, so no real download happens.
 	bad := httptest.NewServer(http.NotFoundHandler())
 	defer bad.Close()
-	s.cfg.ClinVarURL, s.cfg.ClinPGxURL = bad.URL+"/clinvar.vcf.gz", bad.URL+"/x.zip"
+	s.cfg.URLs = map[string]string{"clinvar": bad.URL + "/clinvar.vcf.gz", "clinpgx": bad.URL + "/x.zip"}
 
 	post := func(body string) int {
 		res, err := http.Post(ts.URL+"/api/update", "application/json", strings.NewReader(body))
@@ -422,5 +422,91 @@ func TestRateLimiter(t *testing.T) {
 	}
 	if !l.allow("a", now.Add(1100*time.Millisecond)) {
 		t.Error("token should refill")
+	}
+}
+
+func putJSON(t *testing.T, url, body string, v any) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPut, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if v != nil {
+		_ = json.NewDecoder(res.Body).Decode(v)
+	}
+	return res.StatusCode
+}
+
+type catalogList struct {
+	Catalogs []struct {
+		ID         string
+		Selected   bool
+		Downloaded *struct{ Records int }
+	}
+	Error string
+}
+
+func (l catalogList) selected() string {
+	var ids []string
+	for _, c := range l.Catalogs {
+		if c.Selected {
+			ids = append(ids, c.ID)
+		}
+	}
+	return strings.Join(ids, ",")
+}
+
+func TestCatalogSelection(t *testing.T) {
+	_, ts := newTestServer(t, "")
+	var out catalogList
+	if getJSON(t, ts.URL+"/api/catalogs", &out); out.selected() != "clinvar,clinpgx,gwas,efo,medgen" {
+		t.Errorf("default selection = %s", out.selected())
+	}
+	for _, c := range out.Catalogs {
+		// The test data has ClinVar and ClinPGx and nothing else.
+		if want := c.ID == "clinvar" || c.ID == "clinpgx"; want != (c.Downloaded != nil) {
+			t.Errorf("%s: downloaded = %+v", c.ID, c.Downloaded)
+		}
+	}
+	if code := putJSON(t, ts.URL+"/api/catalogs", `{"selected":["clinvar","clingen"]}`, &out); code != 200 || out.selected() != "clinvar,clingen" {
+		t.Fatalf("save: %d %s", code, out.selected())
+	}
+	var status struct {
+		Catalogs []struct {
+			ID       string
+			Selected bool
+		}
+	}
+	getJSON(t, ts.URL+"/api/status", &status)
+	if len(status.Catalogs) != 6 || !status.Catalogs[5].Selected || status.Catalogs[1].Selected {
+		t.Errorf("status catalogs = %+v", status.Catalogs)
+	}
+	// An add-on needs the catalogue it adds detail to, selected or downloaded.
+	for name, body := range map[string]string{
+		"unknown":         `{"selected":["snpedia"]}`,
+		"missing partner": `{"selected":["efo"]}`,
+		"bad json":        `{`,
+	} {
+		if code := putJSON(t, ts.URL+"/api/catalogs", body, nil); code == 200 {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+	if code := putJSON(t, ts.URL+"/api/catalogs", `{"selected":[]}`, &out); code != 200 || out.selected() != "" {
+		t.Errorf("select none: %d %q", code, out.selected())
+	}
+	// Starting an update with nothing selected is refused, not a no-op.
+	res, err := http.Post(ts.URL+"/api/update", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Errorf("update with nothing selected: %d", res.StatusCode)
 	}
 }

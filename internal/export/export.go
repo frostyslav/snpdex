@@ -40,7 +40,7 @@ func sourceName(s string) string {
 
 func row(f *analysis.Finding) []cell {
 	what := strings.Join(f.Conditions, "; ")
-	details := f.ReviewStatus
+	details := clinvarDetails(f)
 	stars := num(float64(f.Stars))
 	rare := cell{text: yesNo(f.Rare)}
 	switch f.Source {
@@ -86,7 +86,37 @@ func gwasDetails(f *analysis.Finding) string {
 	if f.Citation != "" {
 		out += "; " + f.Citation
 	}
+	if len(f.TraitCategories) > 0 {
+		out += "; category: " + strings.Join(f.TraitCategories, ", ")
+	}
 	return out
+}
+
+// clinvarDetails gives the review status, then the inheritance and ClinGen's
+// verdict when those catalogues were downloaded, for example
+// "criteria provided, single submitter; Autosomal recessive, carrier; ClinGen: HBB Definitive".
+func clinvarDetails(f *analysis.Finding) string {
+	parts := []string{f.ReviewStatus}
+	if len(f.Inheritance) > 0 {
+		inh := strings.Join(f.Inheritance, ", ")
+		switch f.Implication {
+		case analysis.ImplCarrier:
+			inh += ", one copy: carrier"
+		case analysis.ImplMayBeAffected:
+			inh += ", may be affected"
+		}
+		parts = append(parts, inh)
+	}
+	for _, v := range f.Validity {
+		parts = append(parts, "ClinGen: "+v.Gene+" "+v.Classification)
+	}
+	var out []string
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, "; ")
 }
 
 func plural(n int, one, many string) string {

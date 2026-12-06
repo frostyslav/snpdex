@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/frostyslav/snpdex/internal/clingen"
 	"github.com/frostyslav/snpdex/internal/clinpgx"
 	"github.com/frostyslav/snpdex/internal/clinvar"
 	"github.com/frostyslav/snpdex/internal/genome"
@@ -366,5 +367,113 @@ func TestFilterWithGWAS(t *testing.T) {
 	}
 	if s := Summarize(fs, g, Check{}); s.GWAS != 1 || s.ClinVar != 1 || s.ClinPGx != 1 || s.Findings != 3 {
 		t.Errorf("stats = %+v", s)
+	}
+}
+
+func recWithIDs(id int64, rsid, chrom string, class clinvar.Class, ids ...string) clinvar.Record {
+	r := rec(id, rsid, chrom, "A", "G", class, 2)
+	r.Genes = []string{"HBB"}
+	r.ConditionIDs = [][]string{ids}
+	return r
+}
+
+func TestInheritanceImplication(t *testing.T) {
+	ref := &Reference{
+		Inheritance: map[string][]string{"C1": {"AR"}, "C2": {"AD"}, "C3": {"AR", "AD"}, "C4": {"XLR"}},
+	}
+	for _, tc := range []struct {
+		name   string
+		genome string
+		chrom  string
+		class  clinvar.Class
+		medgen string
+		want   string
+	}{
+		{"one copy, recessive", "AG", "1", clinvar.Pathogenic, "C1", ImplCarrier},
+		{"two copies, recessive", "GG", "1", clinvar.Pathogenic, "C1", ImplMayBeAffected},
+		{"one copy, dominant", "AG", "1", clinvar.LikelyPathogenic, "C2", ImplMayBeAffected},
+		{"one copy, both modes", "AG", "1", clinvar.Pathogenic, "C3", ""},
+		{"X-linked", "AG", "1", clinvar.Pathogenic, "C4", ""},
+		{"unknown condition", "AG", "1", clinvar.Pathogenic, "C9", ""},
+		{"X chromosome", "AG", "X", clinvar.Pathogenic, "C1", ""},
+		{"risk factor says nothing", "AG", "1", clinvar.Risk, "C1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := testGenome(t, "rs1\t"+tc.chrom+"\t1\t"+tc.genome)
+			r := recWithIDs(1, "rs1", tc.chrom, tc.class, "MedGen:"+tc.medgen)
+			fs, _ := BuildWith(g, []clinvar.Record{r}, nil, nil, ref)
+			if len(fs) != 1 || fs[0].Implication != tc.want {
+				t.Fatalf("implication = %+v, want %q", fs, tc.want)
+			}
+		})
+	}
+}
+
+func TestInheritanceLabelsAndClinGen(t *testing.T) {
+	cur := clingen.Curation{Gene: "HBB", MondoID: "MONDO:1", Disease: "d", MOI: "AR", Classification: "Disputed", URL: "https://x"}
+	g := testGenome(t, "rs1\t1\t1\tAG")
+	r := recWithIDs(1, "rs1", "1", clinvar.Pathogenic, "MONDO:MONDO:1", "MedGen:C404")
+
+	// Only ClinGen is downloaded: its mode of inheritance is used.
+	ref := &Reference{Validity: map[string]clingen.Curation{clingen.Key("HBB", "MONDO:1"): cur}}
+	fs, _ := BuildWith(g, []clinvar.Record{r}, nil, nil, ref)
+	f := fs[0]
+	if strings.Join(f.Inheritance, ",") != "Autosomal recessive" || f.Implication != ImplCarrier ||
+		len(f.Validity) != 1 || f.Validity[0].Classification != "Disputed" || f.Validity[0].MOI != "Autosomal recessive" {
+		t.Errorf("clingen only: %+v", f)
+	}
+
+	// MedGen wins over ClinGen when it knows the condition.
+	ref.Inheritance = map[string][]string{"C404": {"AD"}}
+	fs, _ = BuildWith(g, []clinvar.Record{r}, nil, nil, ref)
+	if strings.Join(fs[0].Inheritance, ",") != "Autosomal dominant" || fs[0].Implication != ImplMayBeAffected {
+		t.Errorf("both: %+v", fs[0])
+	}
+
+	// A different gene at the same disease ID does not match.
+	r.Genes = []string{"OTHER"}
+	fs, _ = BuildWith(g, []clinvar.Record{r}, nil, nil, ref)
+	if len(fs[0].Validity) != 0 {
+		t.Errorf("validity for another gene: %+v", fs[0].Validity)
+	}
+
+	// Records without condition IDs, and no reference at all, get nothing.
+	plain := rec(1, "rs1", "1", "A", "G", clinvar.Pathogenic, 2)
+	for _, ref := range []*Reference{ref, nil} {
+		fs, _ = BuildWith(g, []clinvar.Record{plain}, nil, nil, ref)
+		if len(fs[0].Inheritance) != 0 || fs[0].Implication != "" || len(fs[0].Validity) != 0 {
+			t.Errorf("plain record: %+v", fs[0])
+		}
+	}
+}
+
+func TestTraitCategoriesAndFilter(t *testing.T) {
+	g := testGenome(t, "rs1\t1\t1\tAG", "rs2\t2\t2\tAG", "rs3\t3\t3\tAG")
+	gw := []gwas.Association{
+		gwasAssoc("rs1", "G", "Height", 12),
+		gwasAssoc("rs2", "G", "asthma, height", 12), // two ontology terms joined by the catalog
+		gwasAssoc("rs3", "G", "unmapped trait", 12),
+	}
+	ref := &Reference{Categories: map[string][]string{
+		"height": {"Body measurement", "Other measurement"},
+		"asthma": {"Respiratory disease"},
+	}}
+	fs, _ := BuildWith(g, nil, nil, gw, ref)
+	by := gwasByRSID(fs)
+	if got := strings.Join(by["rs1"].TraitCategories, ","); got != "Body measurement,Other measurement" {
+		t.Errorf("rs1 = %q", got)
+	}
+	if got := strings.Join(by["rs2"].TraitCategories, ","); got != "Respiratory disease,Body measurement,Other measurement" {
+		t.Errorf("rs2 = %q", got)
+	}
+	if len(by["rs3"].TraitCategories) != 0 {
+		t.Errorf("rs3 = %v", by["rs3"].TraitCategories)
+	}
+	if got := rsids(Filter{Category: "Body measurement"}.Apply(fs)); got != "rs1,rs2" {
+		t.Errorf("category filter = %s", got)
+	}
+	st := Summarize(fs, g, Check{})
+	if len(st.TraitCategories) != 3 || st.TraitCategories[0].Count != 2 {
+		t.Errorf("category counts = %+v", st.TraitCategories)
 	}
 }

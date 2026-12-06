@@ -132,3 +132,15 @@ func TestWriteJSONEmpty(t *testing.T) {
 		t.Errorf("got %q err %v", b.String(), err)
 	}
 }
+
+func TestClinVarDetailsIncludeInheritanceAndValidity(t *testing.T) {
+	f := analysis.Finding{ReviewStatus: "criteria provided, single submitter", Inheritance: []string{"Autosomal recessive"},
+		Implication: analysis.ImplCarrier, Validity: []analysis.Validity{{Gene: "HBB", Classification: "Definitive"}}}
+	want := "criteria provided, single submitter; Autosomal recessive, one copy: carrier; ClinGen: HBB Definitive"
+	if got := clinvarDetails(&f); got != want {
+		t.Errorf("details = %q, want %q", got, want)
+	}
+	if got := clinvarDetails(&analysis.Finding{ReviewStatus: "x"}); got != "x" {
+		t.Errorf("plain details = %q", got)
+	}
+}

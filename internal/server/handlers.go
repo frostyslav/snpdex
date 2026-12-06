@@ -11,11 +11,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/frostyslav/snpdex/internal/analysis"
+	"github.com/frostyslav/snpdex/internal/catalog"
 	"github.com/frostyslav/snpdex/internal/export"
 	"github.com/frostyslav/snpdex/internal/genome"
 	"github.com/frostyslav/snpdex/internal/ollama"
@@ -70,12 +72,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		sources = []store.SourceInfo{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version": s.cfg.Version,
-		"genome":  gs,
-		"sources": sources,
-		"stats":   snap.Stats,
-		"update":  s.updates.status(),
-		"ollama":  s.cfg.OllamaURL,
+		"version":  s.cfg.Version,
+		"genome":   gs,
+		"sources":  sources,
+		"catalogs": s.catalogStatus(r.Context(), snap),
+		"stats":    snap.Stats,
+		"update":   s.updates.status(),
+		"ollama":   s.cfg.OllamaURL,
 	})
 }
 
@@ -85,6 +88,7 @@ func (s *Server) handleFacets(w http.ResponseWriter, r *http.Request) {
 		"classes":     snap.Stats.Classes,
 		"levels":      snap.Stats.Levels,
 		"chromosomes": snap.Chromosomes,
+		"categories":  snap.Stats.TraitCategories,
 	})
 }
 
@@ -104,6 +108,7 @@ func parseQuery(v url.Values) (query, error) {
 	f := &q.filter
 	f.Query = v.Get("q")
 	f.Chromosome = v.Get("chromosome")
+	f.Category = v.Get("category")
 	f.Classes = v["class"]
 	f.Levels = v["level"]
 	switch src := v.Get("source"); src {
@@ -299,6 +304,78 @@ func uploadStatus(err error) int {
 	return http.StatusBadRequest
 }
 
+// --- catalogues ------------------------------------------------------------
+
+// catalogStatus is a catalogue with whether the user selected it and what was
+// downloaded of it.
+type catalogStatus struct {
+	catalog.Catalog
+	Selected   bool              `json:"selected"`
+	Downloaded *store.SourceInfo `json:"downloaded,omitempty"`
+}
+
+func (s *Server) catalogStatus(ctx context.Context, snap *store.Snapshot) []catalogStatus {
+	selected, err := s.store.DB.SelectedCatalogs(ctx)
+	if err != nil {
+		s.log.Error("reading the selected catalogues", "err", err)
+		selected = catalog.Defaults()
+	}
+	out := make([]catalogStatus, len(catalog.All))
+	for i, c := range catalog.All {
+		out[i] = catalogStatus{Catalog: c, Selected: slices.Contains(selected, c.ID)}
+		for j := range snap.Sources {
+			if snap.Sources[j].Name == c.ID {
+				out[i].Downloaded = &snap.Sources[j]
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) handleCatalogs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"catalogs": s.catalogStatus(r.Context(), s.snapshot(r))})
+}
+
+// handleCatalogsSave stores which catalogues the next update downloads.
+func (s *Server) handleCatalogsSave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Selected []string `json:"selected"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		apiError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	selected, err := catalog.Normalize(req.Selected)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	snap := s.snapshot(r)
+	have := func(id string) bool {
+		for _, src := range snap.Sources {
+			if src.Name == id {
+				return true
+			}
+		}
+		return false
+	}
+	if err := catalog.CheckRequires(selected, have); err != nil {
+		apiError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.store.DB.SaveSelectedCatalogs(r.Context(), selected); err != nil {
+		s.log.Error("saving the selected catalogues", "err", err)
+		msg := "could not save the selection"
+		if store.IsBusy(err) {
+			msg = "the database is busy, probably with an update; try again when it finishes"
+		}
+		apiError(w, http.StatusServiceUnavailable, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"catalogs": s.catalogStatus(r.Context(), snap)})
+}
+
 // --- update ----------------------------------------------------------------
 
 func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
@@ -314,13 +391,23 @@ func (s *Server) handleUpdateStart(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	for _, src := range req.Sources {
-		if src != store.SourceClinVar && src != store.SourceClinPGx && src != store.SourceGWAS {
-			apiError(w, http.StatusBadRequest, "sources must be clinvar, clinpgx and/or gwas")
+	sources, err := catalog.Normalize(req.Sources)
+	if err != nil {
+		apiError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(sources) == 0 { // the saved selection
+		if sources, err = s.store.DB.SelectedCatalogs(r.Context()); err != nil {
+			s.log.Error("reading the selected catalogues", "err", err)
+			apiError(w, http.StatusInternalServerError, "could not read the selected catalogues")
 			return
 		}
 	}
-	err := s.updates.start(update.Options{Sources: req.Sources})
+	if len(sources) == 0 {
+		apiError(w, http.StatusBadRequest, "select at least one catalogue to download")
+		return
+	}
+	err = s.updates.start(update.Options{Sources: sources})
 	if errors.Is(err, errUpdateRunning) {
 		apiError(w, http.StatusConflict, err.Error())
 		return

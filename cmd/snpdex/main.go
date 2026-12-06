@@ -27,7 +27,7 @@ Commands:
   serve        Start the web interface (default http://127.0.0.1:8080)
   import       Import a raw data file from 23andMe, AncestryDNA, MyHeritage or FamilyTreeDNA
   convert      Write a raw data file as a normalized, sorted TSV (rsid, chromosome, position, genotype)
-  update       Download ClinVar, ClinPGx and the GWAS Catalog, or import them from files
+  update       Download the selected reference catalogues, or import them from files
   stats        Print a summary and your top findings
   healthcheck  Check a running server (for container health checks)
   version      Print the version

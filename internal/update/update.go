@@ -17,18 +17,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/frostyslav/snpdex/internal/catalog"
+	"github.com/frostyslav/snpdex/internal/clingen"
 	"github.com/frostyslav/snpdex/internal/clinpgx"
 	"github.com/frostyslav/snpdex/internal/clinvar"
+	"github.com/frostyslav/snpdex/internal/efo"
 	"github.com/frostyslav/snpdex/internal/gwas"
+	"github.com/frostyslav/snpdex/internal/medgen"
 	"github.com/frostyslav/snpdex/internal/store"
-)
-
-// Default download locations. ClinVar's GRCh37 release matches the build of
-// consumer chip files.
-const (
-	DefaultClinVarURL = "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh37/clinvar.vcf.gz"
-	DefaultClinPGxURL = "https://api.clinpgx.org/v1/download/file/data/clinicalAnnotations.zip"
-	DefaultGWASURL    = "https://ftp.ebi.ac.uk/pub/databases/gwas/releases/latest/gwas-catalog-associations_ontology-annotated-full.zip"
 )
 
 // Download size limits, well above the current sizes. A download that grows
@@ -37,6 +33,9 @@ const (
 	maxClinVar = 4 << 30  // about 200 MB
 	maxClinPGx = 64 << 20 // about 1.2 MB
 	maxGWAS    = 1 << 30  // about 75 MB
+	maxEFO     = 1 << 30  // about 20 MB
+	maxMedGen  = 2 << 30  // about 18 MB
+	maxClinGen = 64 << 20 // about 1.1 MB
 )
 
 // Progress is a snapshot of a running update.
@@ -58,23 +57,24 @@ type Done struct {
 	Records int    `json:"records"`
 }
 
-// Options selects what to update. A file path skips the download.
+// Options selects what to update.
 type Options struct {
-	Sources     []string // store.SourceClinVar, store.SourceClinPGx, store.SourceGWAS; empty means all
-	ClinVarFile string
-	ClinPGxFile string
-	GWASFile    string
+	// Sources lists catalogue IDs from the catalog package. Empty means the
+	// catalogues the user selected, or the defaults if none were selected.
+	Sources []string
+	// Files maps a catalogue ID to a local copy of its file, which is
+	// imported instead of downloading.
+	Files map[string]string
 }
 
 // Updater downloads and imports the reference data.
 type Updater struct {
-	DB         *store.DB
-	HTTP       *http.Client
-	UserAgent  string
-	ClinVarURL string
-	ClinPGxURL string
-	GWASURL    string
-	TempDir    string // where downloads are kept until imported; must be writable
+	DB        *store.DB
+	HTTP      *http.Client
+	UserAgent string
+	// URLs overrides the default download location of a catalogue, by ID.
+	URLs    map[string]string
+	TempDir string // where downloads are kept until imported; must be writable
 
 	mu   sync.Mutex
 	prog Progress
@@ -84,14 +84,21 @@ type Updater struct {
 // New returns an Updater with the default sources.
 func New(db *store.DB, userAgent, tempDir string) *Updater {
 	return &Updater{
-		DB:         db,
-		HTTP:       &http.Client{Timeout: 30 * time.Minute},
-		UserAgent:  userAgent,
-		ClinVarURL: DefaultClinVarURL,
-		ClinPGxURL: DefaultClinPGxURL,
-		GWASURL:    DefaultGWASURL,
-		TempDir:    tempDir,
+		DB:        db,
+		HTTP:      &http.Client{Timeout: 30 * time.Minute},
+		UserAgent: userAgent,
+		URLs:      map[string]string{},
+		TempDir:   tempDir,
 	}
+}
+
+// URL returns where the catalogue is downloaded from.
+func (u *Updater) URL(id string) string {
+	if v := u.URLs[id]; v != "" {
+		return v
+	}
+	c, _ := catalog.ByID(id)
+	return c.URL
 }
 
 func (u *Updater) set(fn func(*Progress)) {
@@ -116,33 +123,49 @@ func (u *Updater) Run(ctx context.Context, opt Options, report func(Progress)) e
 
 	sources := opt.Sources
 	if len(sources) == 0 {
-		sources = []string{store.SourceClinVar, store.SourceClinPGx, store.SourceGWAS}
+		var err error
+		if sources, err = u.DB.SelectedCatalogs(ctx); err != nil {
+			u.fail(err)
+			return fmt.Errorf("reading the selected catalogues: %w", err)
+		}
+	}
+	sources, err := catalog.Normalize(sources) // known IDs, in download order
+	if err != nil {
+		u.fail(err)
+		return err
 	}
 	for _, src := range sources {
-		var d Done
-		var err error
-		switch src {
-		case store.SourceClinVar:
-			d, err = u.clinVar(ctx, opt.ClinVarFile)
-		case store.SourceClinPGx:
-			d, err = u.clinPGx(ctx, opt.ClinPGxFile)
-		case store.SourceGWAS:
-			d, err = u.gwas(ctx, opt.GWASFile)
-		default:
-			err = fmt.Errorf("unknown source %q (want %s, %s or %s)", src, store.SourceClinVar, store.SourceClinPGx, store.SourceGWAS)
-		}
+		d, err := u.importers()[src](ctx, opt.Files[src])
 		if err != nil {
-			state := "failed"
-			if errors.Is(err, context.Canceled) {
-				state = "cancelled"
-			}
-			u.set(func(p *Progress) { p.State, p.Message = state, err.Error() })
+			u.fail(err)
 			return fmt.Errorf("%s: %w", src, err)
 		}
 		u.set(func(p *Progress) { p.Done = append(p.Done, d) })
 	}
 	u.set(func(p *Progress) { p.State, p.Source, p.Step = "done", "", "" })
 	return nil
+}
+
+// fail records the end of an update that stopped with err.
+func (u *Updater) fail(err error) {
+	state := "failed"
+	if errors.Is(err, context.Canceled) {
+		state = "cancelled"
+	}
+	u.set(func(p *Progress) { p.State, p.Message = state, err.Error() })
+}
+
+// importers maps each catalogue ID to the function that downloads (or, given a
+// file name, reads) and imports it. Every ID in catalog.All needs an entry.
+func (u *Updater) importers() map[string]func(ctx context.Context, file string) (Done, error) {
+	return map[string]func(context.Context, string) (Done, error){
+		catalog.ClinVar: u.clinVar,
+		catalog.ClinPGx: u.clinPGx,
+		catalog.GWAS:    u.gwas,
+		catalog.EFO:     u.efo,
+		catalog.MedGen:  u.medGen,
+		catalog.ClinGen: u.clinGen,
+	}
 }
 
 // countingReader reports bytes read.
@@ -237,15 +260,15 @@ func (u *Updater) expectedMD5(ctx context.Context, url string) (string, error) {
 }
 
 func (u *Updater) clinVar(ctx context.Context, file string) (Done, error) {
-	src := store.SourceInfo{URL: u.ClinVarURL, UpdatedAt: time.Now()}
+	src := store.SourceInfo{URL: u.URL(catalog.ClinVar), UpdatedAt: time.Now()}
 	path := file
 	if path == "" {
-		want, err := u.expectedMD5(ctx, u.ClinVarURL)
+		want, err := u.expectedMD5(ctx, u.URL(catalog.ClinVar))
 		if err != nil {
 			return Done{}, fmt.Errorf("fetching checksum: %w", err)
 		}
 		var got string
-		path, got, err = u.download(ctx, store.SourceClinVar, u.ClinVarURL, maxClinVar)
+		path, got, err = u.download(ctx, store.SourceClinVar, u.URL(catalog.ClinVar), maxClinVar)
 		if err != nil {
 			return Done{}, err
 		}
@@ -299,7 +322,7 @@ func (u *Updater) clinVar(ctx context.Context, file string) (Done, error) {
 }
 
 func (u *Updater) clinPGx(ctx context.Context, file string) (Done, error) {
-	src := store.SourceInfo{URL: u.ClinPGxURL, UpdatedAt: time.Now()}
+	src := store.SourceInfo{URL: u.URL(catalog.ClinPGx), UpdatedAt: time.Now()}
 	var data []byte
 	var err error
 	if file != "" {
@@ -307,7 +330,7 @@ func (u *Updater) clinPGx(ctx context.Context, file string) (Done, error) {
 		data, err = os.ReadFile(file)
 	} else {
 		var path string
-		path, _, err = u.download(ctx, store.SourceClinPGx, u.ClinPGxURL, maxClinPGx)
+		path, _, err = u.download(ctx, store.SourceClinPGx, u.URL(catalog.ClinPGx), maxClinPGx)
 		if err == nil {
 			defer func() { _ = os.Remove(path) }()
 			data, err = os.ReadFile(path)
@@ -331,11 +354,11 @@ func (u *Updater) clinPGx(ctx context.Context, file string) (Done, error) {
 }
 
 func (u *Updater) gwas(ctx context.Context, file string) (Done, error) {
-	src := store.SourceInfo{URL: u.GWASURL, UpdatedAt: time.Now()}
+	src := store.SourceInfo{URL: u.URL(catalog.GWAS), UpdatedAt: time.Now()}
 	path := file
 	if path == "" {
 		var err error
-		path, _, err = u.download(ctx, store.SourceGWAS, u.GWASURL, maxGWAS)
+		path, _, err = u.download(ctx, store.SourceGWAS, u.URL(catalog.GWAS), maxGWAS)
 		if err != nil {
 			return Done{}, err
 		}
@@ -375,4 +398,103 @@ func (u *Updater) gwas(ctx context.Context, file string) (Done, error) {
 	}
 	u.set(func(p *Progress) { p.Records = n })
 	return Done{Source: store.SourceGWAS, Version: src.Version, Records: n}, nil
+}
+
+// fetch returns the path of a catalogue's file: file itself when given,
+// otherwise a download. The release has no version of its own, so the source
+// gets the date of the download or of the local file. The returned function
+// removes a downloaded file.
+func (u *Updater) fetch(ctx context.Context, id, file string, limit int64) (string, store.SourceInfo, func(), error) {
+	src := store.SourceInfo{URL: u.URL(id), Version: time.Now().Format("2006-01-02"), UpdatedAt: time.Now()}
+	if file != "" {
+		fi, err := os.Stat(file)
+		if err != nil {
+			return "", src, func() {}, err
+		}
+		src.URL, src.Version = "file://"+filepath.Base(file), fi.ModTime().Format("2006-01-02")
+		return file, src, func() {}, nil
+	}
+	path, _, err := u.download(ctx, id, src.URL, limit)
+	if err != nil {
+		return "", src, func() {}, err
+	}
+	return path, src, func() { _ = os.Remove(path) }, nil
+}
+
+func (u *Updater) importing(id string) {
+	u.set(func(p *Progress) { p.Source, p.Step, p.Records = id, "importing", 0 })
+}
+
+func (u *Updater) efo(ctx context.Context, file string) (Done, error) {
+	path, src, cleanup, err := u.fetch(ctx, catalog.EFO, file, maxEFO)
+	if err != nil {
+		return Done{}, err
+	}
+	defer cleanup()
+	f, err := os.Open(path)
+	if err != nil {
+		return Done{}, err
+	}
+	defer func() { _ = f.Close() }()
+	u.importing(catalog.EFO)
+	ms, err := efo.Parse(f)
+	if err != nil {
+		return Done{}, err
+	}
+	n, err := u.DB.ReplaceTraitCategories(ctx, src, ms)
+	if err != nil {
+		return Done{}, err
+	}
+	u.set(func(p *Progress) { p.Records = n })
+	return Done{Source: catalog.EFO, Version: src.Version, Records: n}, nil
+}
+
+func (u *Updater) medGen(ctx context.Context, file string) (Done, error) {
+	path, src, cleanup, err := u.fetch(ctx, catalog.MedGen, file, maxMedGen)
+	if err != nil {
+		return Done{}, err
+	}
+	defer cleanup()
+	f, err := os.Open(path)
+	if err != nil {
+		return Done{}, err
+	}
+	defer func() { _ = f.Close() }()
+	u.importing(catalog.MedGen)
+	ins, err := medgen.Parse(f)
+	if err != nil {
+		return Done{}, err
+	}
+	n, err := u.DB.ReplaceInheritance(ctx, src, ins)
+	if err != nil {
+		return Done{}, err
+	}
+	u.set(func(p *Progress) { p.Records = n })
+	return Done{Source: catalog.MedGen, Version: src.Version, Records: n}, nil
+}
+
+func (u *Updater) clinGen(ctx context.Context, file string) (Done, error) {
+	path, src, cleanup, err := u.fetch(ctx, catalog.ClinGen, file, maxClinGen)
+	if err != nil {
+		return Done{}, err
+	}
+	defer cleanup()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Done{}, err
+	}
+	u.importing(catalog.ClinGen)
+	cs, err := clingen.Parse(bytes.NewReader(data))
+	if err != nil {
+		return Done{}, err
+	}
+	if d := clingen.Created(data); d != "" {
+		src.Version = d
+	}
+	n, err := u.DB.ReplaceClinGen(ctx, src, cs)
+	if err != nil {
+		return Done{}, err
+	}
+	u.set(func(p *Progress) { p.Records = n })
+	return Done{Source: catalog.ClinGen, Version: src.Version, Records: n}, nil
 }

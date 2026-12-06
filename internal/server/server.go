@@ -26,13 +26,11 @@ type Config struct {
 	Version      string
 	DataDir      string // for temporary downloads
 	OllamaURL    string
-	UserAgent    string // sent when downloading reference data
-	ClinVarURL   string // overrides the default download location
-	ClinPGxURL   string
-	GWASURL      string
-	MaxUpload    int64    // largest accepted raw data upload, in bytes
-	Metrics      bool     // serve /metrics
-	AllowedHosts []string // extra Host header values to accept; "*" accepts any
+	UserAgent    string            // sent when downloading reference data
+	URLs         map[string]string // catalogue ID to a download location that replaces the default
+	MaxUpload    int64             // largest accepted raw data upload, in bytes
+	Metrics      bool              // serve /metrics
+	AllowedHosts []string          // extra Host header values to accept; "*" accepts any
 }
 
 // Server serves the API and UI.
@@ -72,14 +70,10 @@ func New(ctx context.Context, cfg Config, st *store.Store, log *slog.Logger) *Se
 
 func (s *Server) newUpdater() *update.Updater {
 	u := update.New(s.store.DB, s.cfg.UserAgent, s.cfg.DataDir)
-	if s.cfg.ClinVarURL != "" {
-		u.ClinVarURL = s.cfg.ClinVarURL
-	}
-	if s.cfg.ClinPGxURL != "" {
-		u.ClinPGxURL = s.cfg.ClinPGxURL
-	}
-	if s.cfg.GWASURL != "" {
-		u.GWASURL = s.cfg.GWASURL
+	for id, url := range s.cfg.URLs {
+		if url != "" {
+			u.URLs[id] = url
+		}
 	}
 	return u
 }
@@ -110,6 +104,8 @@ func (s *Server) routes() http.Handler {
 	api("GET /api/findings/{id}", s.handleFinding, false)
 	api("GET /api/export", s.handleExport, true)
 	api("POST /api/import", s.handleImport, true)
+	api("GET /api/catalogs", s.handleCatalogs, false)
+	api("PUT /api/catalogs", s.handleCatalogsSave, false)
 	api("GET /api/update", s.handleUpdateStatus, false)
 	api("POST /api/update", s.handleUpdateStart, true)
 	api("DELETE /api/update", s.handleUpdateStop, true)

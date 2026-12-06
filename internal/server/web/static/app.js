@@ -70,11 +70,11 @@
     { id: 'toggle', label: '', fixed: true },
   ];
 
-  const blankFilters = () => ({ q: '', source: '', classes: new Set(), levels: new Set(), stars: '0', zygosity: '', hideRare: false, chromosome: '' });
+  const blankFilters = () => ({ q: '', source: '', classes: new Set(), levels: new Set(), stars: '0', zygosity: '', hideRare: false, chromosome: '', category: '' });
 
   const state = {
     status: null,
-    facets: { classes: [], levels: [], chromosomes: [] },
+    facets: { classes: [], levels: [], chromosomes: [], categories: [] },
     filters: blankFilters(),
     sort: 'importance',
     page: 1,
@@ -105,6 +105,7 @@
     if (f.zygosity) p.set('zygosity', f.zygosity);
     if (f.hideRare) p.set('hide_rare', '1');
     if (f.chromosome) p.set('chromosome', f.chromosome);
+    if (f.category) p.set('category', f.category);
     p.set('sort', state.sort);
     for (const [k, v] of Object.entries(extra || {})) p.set(k, v);
     return p;
@@ -207,7 +208,7 @@
           importReport()),
         h('div', { class: 'step' + (haveData ? ' done' : '') },
           h('h2', { text: haveData ? 'Reference data downloaded' : 'Download the reference data' }),
-          h('p', { text: 'About 300 MB from NCBI, ClinPGx and the GWAS Catalog; it takes a few minutes. Your genome is not sent anywhere.' }),
+          h('p', { text: 'Choose the catalogues to download; it takes a few minutes. Your genome is not sent anywhere.' }),
           updatePanel())));
   }
 
@@ -264,16 +265,76 @@
     } else if (u.state === 'cancelled') {
       parts.push(h('div', { class: 'notice warn' }, h('p', { text: 'The update was stopped. The data stored before it is unchanged.' })));
     }
+    const chosen = selectedCatalogs();
+    const mb = chosen.reduce((sum, c) => sum + c.size_mb, 0);
+    parts.unshift(catalogPicker(running));
     parts.push(running
       ? h('button', { class: 'btn', type: 'button', text: 'Stop', on: { click: stopUpdate } })
       : h('button', {
-        class: 'btn primary', type: 'button', text: state.status.sources.length ? 'Update now' : 'Download',
-        on: { click: startUpdate },
+        class: 'btn primary', type: 'button', text: state.status.sources.length ? 'Update selected' : 'Download selected',
+        disabled: chosen.length === 0, on: { click: startUpdate },
       }));
+    if (!running) parts.push(h('p', { class: 'catalogs-total', text: chosen.length ? `${chosen.length} selected, about ${fmt.format(mb)} MB.` : 'Select at least one catalogue.' }));
     return h('div', {}, parts);
   }
 
-  const label = (source) => ({ clinpgx: 'ClinPGx', gwas: 'GWAS Catalog' })[source] || 'ClinVar';
+  const catalogs = () => state.status.catalogs || [];
+  const selectedCatalogs = () => catalogs().filter((c) => c.selected);
+  const label = (source) => (catalogs().find((c) => c.id === source) || { name: source }).name;
+  const shortDate = (iso) => (iso ? new Date(iso).toLocaleDateString() : '');
+
+  // catalogPicker lists every catalogue with a checkbox. The choice is saved at
+  // once and decides what "Update" downloads, here and in "snpdex update".
+  function catalogPicker(locked) {
+    const list = catalogs();
+    const byId = Object.fromEntries(list.map((c) => [c.id, c]));
+    return h('div', { class: 'catalogs', role: 'group', 'aria-label': 'Catalogues to download' }, list.map((c) => {
+      const box = h('input', { type: 'checkbox', disabled: locked });
+      box.checked = c.selected;
+      box.addEventListener('change', () => saveSelection(c, box.checked, byId));
+      const meta = [c.license, `about ${fmt.format(c.size_mb)} MB`,
+        c.downloaded ? `downloaded ${shortDate(c.downloaded.updated_at)}${c.selected ? '' : ', not updated'}` : 'not downloaded'];
+      return h('label', { class: 'catalog' + (locked ? ' locked' : '') },
+        box,
+        h('span', { class: 'name' }, c.name,
+          (c.requires || []).length ? h('small', { class: 'muted', text: 'adds to ' + c.requires.map((r) => (byId[r] || { name: r }).name).join(', ') }) : null),
+        h('p', { class: 'about', text: c.description }),
+        h('p', { class: 'meta' }, meta.join(' \u00b7 ')));
+    }));
+  }
+
+  // saveSelection applies a click. A catalogue that adds detail to another one
+  // selects it too, and unselecting a catalogue unselects its add-ons, unless
+  // the data they need is already downloaded.
+  async function saveSelection(c, on, byId) {
+    const chosen = new Set(selectedCatalogs().map((x) => x.id));
+    const covered = (id) => chosen.has(id) || (byId[id] && byId[id].downloaded);
+    if (on) {
+      const add = (x) => { chosen.add(x.id); for (const r of x.requires || []) if (!covered(r)) add(byId[r]); };
+      add(c);
+    } else {
+      chosen.delete(c.id);
+      for (let again = true; again;) {
+        again = false;
+        for (const x of catalogs()) {
+          if (chosen.has(x.id) && (x.requires || []).some((r) => !covered(r))) { chosen.delete(x.id); again = true; }
+        }
+      }
+    }
+    try {
+      const res = await request('/api/catalogs', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selected: [...chosen] }),
+      });
+      state.status.catalogs = res.catalogs;
+    } catch (e) {
+      toast(e.message);
+    }
+    renderPanels();
+  }
+  function renderPanels() {
+    if (!hasResults()) renderSetup();
+    if ($('data-dialog').open) renderData();
+  }
 
   async function startUpdate() {
     try {
@@ -372,6 +433,11 @@
     const chrom = $('f-chromosome');
     chrom.replaceChildren(h('option', { value: '', text: 'all' }), ...state.facets.chromosomes.map((c) => h('option', { value: c, text: c })));
     chrom.value = f.chromosome;
+    const cats = state.facets.categories || [];
+    $('category-field').hidden = cats.length === 0;
+    const cat = $('f-category');
+    cat.replaceChildren(h('option', { value: '', text: 'all' }), ...cats.map((c) => h('option', { value: c.name, text: `${c.label} (${fmt.format(c.count)})` })));
+    cat.value = f.category;
   }
 
   function syncFilterInputs() {
@@ -381,6 +447,7 @@
     $('f-zygosity').value = f.zygosity;
     $('f-hide-rare').checked = f.hideRare;
     $('f-chromosome').value = f.chromosome;
+    $('f-category').value = f.category;
     for (const tab of document.querySelectorAll('.tab')) tab.setAttribute('aria-selected', String(tab.dataset.source === f.source));
     renderFilters();
   }
@@ -514,19 +581,31 @@
       ['Your genotype', `${f.genotype}: ${copies} of the ${f.alt} allele (reference ${f.ref}), ${f.zygosity}`],
       ['Position', `chromosome ${f.chromosome}, ${fmt.format(f.position)} (GRCh37)`],
       ['Population frequency', f.allele_freq != null ? `${(f.allele_freq * 100).toPrecision(2)}% of alleles` : 'not reported'],
+      ...(f.inheritance || []).length ? [['Inheritance', f.inheritance.join(', ')]] : [],
     ];
     const notes = [];
     if (f.rare && (f.class === 'pathogenic' || f.class === 'likely_pathogenic' || f.class === 'conflicting')) {
       notes.push(h('div', { class: 'notice warn' }, h('p', { text: 'This is a rare variant. Chip calls of rare variants are often wrong, so confirm it with a clinical test before drawing conclusions.' })));
     }
-    if (f.copies === 1 && (f.class === 'pathogenic' || f.class === 'likely_pathogenic')) {
-      notes.push(h('div', { class: 'notice' }, h('p', { text: 'With one copy, a variant linked to a recessive condition usually makes you a carrier rather than affected. ClinVar does not record the inheritance pattern here; check the condition.' })));
+    const mode = (f.inheritance || []).join(' and ').toLowerCase();
+    if (f.implication === 'carrier') {
+      notes.push(h('div', { class: 'notice' }, h('p', { text: `This condition is inherited as ${mode}. With one copy of the variant you are most likely a carrier, not affected, but you can pass it on. Chip results can be wrong, so confirm with a clinical test.` })));
+    } else if (f.implication === 'may_be_affected') {
+      notes.push(h('div', { class: 'notice warn' }, h('p', { text: `This condition is inherited as ${mode}. With ${f.copies === 1 ? 'one copy' : 'two copies'} of the variant you may be affected. Confirm with a clinical test and talk to a doctor or genetic counselor.` })));
+    } else if (f.copies === 1 && (f.class === 'pathogenic' || f.class === 'likely_pathogenic')) {
+      notes.push(h('div', { class: 'notice' }, h('p', { text: mode
+        ? `The condition is inherited as ${mode}, so one copy does not settle whether you are affected. Check the condition.`
+        : 'With one copy, a variant linked to a recessive condition usually makes you a carrier rather than affected. snpdex does not know the inheritance pattern of this condition (download the MedGen catalogue, and ClinVar again, to add it); check the condition.' })));
     }
     return [
       h('h3', { text: 'ClinVar' }),
       h('dl', {}, items.map(([k, v]) => [h('dt', { text: k }), h('dd', {}, v)])),
       h('h3', { text: 'Conditions' }),
       (f.conditions || []).length ? h('ul', {}, f.conditions.map((c) => h('li', { text: c }))) : h('p', { class: 'muted', text: 'None named.' }),
+      (f.validity || []).length ? [h('h3', { text: 'ClinGen gene-disease validity' }),
+        h('ul', {}, f.validity.map((v) => h('li', {}, `${v.gene} and ${v.disease}: `, h('strong', { text: v.classification }),
+          v.moi ? `, ${v.moi.toLowerCase()}` : '', ' ', v.url ? h('a', { href: v.url, target: '_blank', rel: 'noopener noreferrer', text: 'curation' }) : null))),
+        h('p', { class: 'muted', text: 'Definitive, strong and moderate mean the gene is known to cause the disease. Limited, disputed and refuted mean the evidence is weak or against it.' })] : null,
       notes,
       h('div', { class: 'links' }, h('a', { class: 'btn small', href: f.url, target: '_blank', rel: 'noopener noreferrer', text: 'Open in ClinVar' })),
     ];
@@ -543,6 +622,7 @@
       ['Strongest p-value', f.p_value],
       ['Effect size', f.effect || 'not reported'],
       ['Risk allele frequency', f.risk_allele_freq != null ? `${(f.risk_allele_freq * 100).toPrecision(2)}% in the study` : 'not reported'],
+      ...(f.trait_categories || []).length ? [['Category', f.trait_categories.join(', ')]] : [],
       ['Studies', fmt.format(f.studies)],
       ['Position', `chromosome ${f.chromosome}, ${fmt.format(f.position)} (your file's build)`],
     ];
@@ -688,7 +768,8 @@
               h('td', { text: label(src.name) }), h('td', { text: src.version || '\u2014' }),
               h('td', { text: fmt.format(src.records) }), h('td', { text: date(src.updated_at) })))))
           : h('p', { text: 'Nothing downloaded yet.' }),
-        h('p', {}, 'ClinVar releases monthly. snpdex keeps pathogenic, likely pathogenic, conflicting, risk, drug-response and protective classifications, and leaves out benign and uncertain ones. ',
+        h('p', {}, 'Tick the catalogues to download below; your choice is kept for later updates. A catalogue you untick stays in the table above until you replace it, but is no longer updated. ',
+          'ClinVar releases monthly. snpdex keeps pathogenic, likely pathogenic, conflicting, risk, drug-response and protective classifications, and leaves out benign and uncertain ones. ',
           'The GWAS Catalog is kept by NHGRI-EBI; snpdex keeps associations with a p-value below 5\u00d710\u207b\u2078 that name one variant and one risk allele. ',
           'ClinPGx data is licensed ', h('a', { href: 'https://creativecommons.org/licenses/by-sa/4.0/', target: '_blank', rel: 'noopener noreferrer', text: 'CC BY-SA 4.0' }), '.'),
         updatePanel()));
@@ -843,6 +924,7 @@
     $('f-zygosity').addEventListener('change', (e) => { state.filters.zygosity = e.target.value; changed(); });
     $('f-hide-rare').addEventListener('change', (e) => { state.filters.hideRare = e.target.checked; changed(); });
     $('f-chromosome').addEventListener('change', (e) => { state.filters.chromosome = e.target.value; changed(); });
+    $('f-category').addEventListener('change', (e) => { state.filters.category = e.target.value; changed(); });
     $('reset-btn').addEventListener('click', resetFilters);
     for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click', () => setSource(tab.dataset.source));
     $('sort').addEventListener('change', (e) => { state.sort = e.target.value; changed(); });

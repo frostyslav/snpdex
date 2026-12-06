@@ -262,6 +262,15 @@ tr.details > td { padding: 0 0.6rem 1rem; background: var(--hover); border-botto
 .sources { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin: 0.4rem 0 0.8rem; }
 .sources th, .sources td { text-align: left; padding: 0.4rem 0.6rem 0.4rem 0; border-bottom: 1px solid var(--line-2); }
 .sources th { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-3); }
+.catalogs { display: flex; flex-direction: column; gap: 0.1rem; margin: 0.4rem 0 0.9rem; }
+.catalog { display: grid; grid-template-columns: auto 1fr; gap: 0 0.65rem; padding: 0.5rem 0; border-bottom: 1px solid var(--line-2); cursor: pointer; align-items: start; }
+.catalog input { margin-top: 0.25rem; }
+.catalog.locked { cursor: default; opacity: 0.75; }
+.catalog .name { font-weight: 600; font-size: 0.93rem; color: var(--ink); }
+.catalog .name small { font-weight: 400; margin-left: 0.4rem; }
+.catalog .about, .catalog .meta { grid-column: 2; font-size: 0.85rem; color: var(--ink-3); margin: 0; }
+.catalog .meta .have { color: var(--brand); }
+.catalogs-total { font-size: 0.9rem; color: var(--ink-2); margin: 0 0 0.7rem; }
 .meter { height: 6px; border-radius: 3px; background: var(--line-2); overflow: hidden; margin: 0.6rem 0 0.3rem; }
 .meter span { display: block; height: 100%; width: var(--w, 0%); background: var(--brand); transition: width 0.3s; }
 .meter.busy span { width: 35%; animation: slide 1.2s ease-in-out infinite; }

@@ -30,3 +30,15 @@ machine when asked, and each keeps its own terms:
   Open data under the EMBL-EBI terms of use
   (https://www.ebi.ac.uk/about/terms-of-use/). How to cite it:
   https://www.ebi.ac.uk/gwas/docs/about
+
+  MedGen, NCBI. https://www.ncbi.nlm.nih.gov/medgen/
+  Public NCBI data. The inheritance relations come from OMIM records that
+  NCBI redistributes in MedGen.
+
+  ClinGen gene-disease validity curations, Clinical Genome Resource.
+  https://clinicalgenome.org/
+  Released under CC0; attribution is requested:
+  https://clinicalgenome.org/docs/terms-of-use/
+
+  GWAS Catalog trait mappings (gwas-efo-trait-mappings.tsv), NHGRI-EBI.
+  Same terms as the GWAS Catalog above.

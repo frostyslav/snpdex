@@ -11,6 +11,7 @@ package analysis
 
 import (
 	"hash/fnv"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,6 +66,14 @@ type Finding struct {
 	Conditions   []string `json:"conditions,omitempty"`
 	AlleleFreq   *float64 `json:"allele_freq,omitempty"`
 	Rare         bool     `json:"rare"`
+	// Inheritance lists how the conditions are inherited, for example
+	// "Autosomal recessive". Implication is "carrier" or "may_be_affected"
+	// when the inheritance and the number of copies tell which. Validity is
+	// ClinGen's verdict on the gene and condition. All are empty without
+	// the MedGen and ClinGen catalogues.
+	Inheritance []string   `json:"inheritance,omitempty"`
+	Implication string     `json:"implication,omitempty"`
+	Validity    []Validity `json:"validity,omitempty"`
 
 	// ClinPGx
 	Level      string          `json:"level,omitempty"`
@@ -75,16 +84,17 @@ type Finding struct {
 	// GWAS Catalog. Copies and Zygosity count the risk allele, which is on the
 	// plus strand. ReportedAllele is the allele as the study reported it; it
 	// differs from RiskAllele when Strand is "converted".
-	RiskAllele     string   `json:"risk_allele,omitempty"`
-	ReportedAllele string   `json:"reported_allele,omitempty"`
-	Strand         string   `json:"strand,omitempty"` // "as reported" or "converted"
-	PValue         string   `json:"p_value,omitempty"`
-	Effect         string   `json:"effect,omitempty"`
-	RiskAlleleAF   *float64 `json:"risk_allele_freq,omitempty"`
-	Studies        int      `json:"studies,omitempty"`
-	Citation       string   `json:"citation,omitempty"`
-	StudyTitle     string   `json:"study_title,omitempty"`
-	PubMedID       string   `json:"pubmed_id,omitempty"`
+	RiskAllele      string   `json:"risk_allele,omitempty"`
+	ReportedAllele  string   `json:"reported_allele,omitempty"`
+	Strand          string   `json:"strand,omitempty"` // "as reported" or "converted"
+	PValue          string   `json:"p_value,omitempty"`
+	Effect          string   `json:"effect,omitempty"`
+	RiskAlleleAF    *float64 `json:"risk_allele_freq,omitempty"`
+	Studies         int      `json:"studies,omitempty"`
+	TraitCategories []string `json:"trait_categories,omitempty"`
+	Citation        string   `json:"citation,omitempty"`
+	StudyTitle      string   `json:"study_title,omitempty"`
+	PubMedID        string   `json:"pubmed_id,omitempty"`
 
 	URL string `json:"url"`
 }
@@ -217,6 +227,12 @@ func clinvarURL(id int64) string {
 // GWAS Catalog associations. The findings are sorted by importance, highest
 // first.
 func Build(g *genome.Genome, cv []clinvar.Record, pgx []clinpgx.Annotation, gw []gwas.Association) ([]Finding, Check) {
+	return BuildWith(g, cv, pgx, gw, nil)
+}
+
+// BuildWith is Build with the catalogues that add detail to the findings.
+// ref may be nil.
+func BuildWith(g *genome.Genome, cv []clinvar.Record, pgx []clinpgx.Annotation, gw []gwas.Association, ref *Reference) ([]Finding, Check) {
 	var out []Finding
 	var chk Check
 	if g.Len() == 0 {
@@ -251,7 +267,7 @@ func Build(g *genome.Genome, cv []clinvar.Record, pgx []clinpgx.Annotation, gw [
 			if copies == 0 {
 				continue
 			}
-			out = append(out, clinvarFinding(call, r, copies))
+			out = append(out, clinvarFinding(call, r, copies, ref))
 		}
 	}
 
@@ -318,36 +334,37 @@ func Build(g *genome.Genome, cv []clinvar.Record, pgx []clinpgx.Annotation, gw [
 		if strand == strandConverted {
 			chk.GWASConverted++
 		}
-		out = append(out, gwasFinding(call, a, string(allele), strand, copies))
+		out = append(out, gwasFinding(call, a, string(allele), strand, copies, ref))
 	}
 	Sort(out, "importance", true)
 	return out, chk
 }
 
-func gwasFinding(call genome.Call, a *gwas.Association, allele, strand string, copies int) Finding {
+func gwasFinding(call genome.Call, a *gwas.Association, allele, strand string, copies int, ref *Reference) Finding {
 	f := Finding{
-		ID:             gwasID(a),
-		Source:         SourceGWAS,
-		RSID:           a.RSID,
-		Gene:           a.Gene,
-		Chromosome:     call.Chrom,
-		Position:       call.Pos,
-		Genotype:       call.Genotype(),
-		Importance:     gwasImportance(a.MLogP),
-		Label:          "Association",
-		Summary:        a.Trait,
-		Copies:         copies,
-		Zygosity:       zygosity(copies, call.Chrom),
-		RiskAllele:     allele,
-		ReportedAllele: a.Allele,
-		Strand:         strand,
-		PValue:         a.PValue,
-		Effect:         a.Effect,
-		Studies:        a.Studies,
-		Citation:       citation(a),
-		StudyTitle:     a.Study,
-		PubMedID:       a.PubMed,
-		URL:            gwasURL(a.RSID),
+		ID:              gwasID(a),
+		Source:          SourceGWAS,
+		RSID:            a.RSID,
+		Gene:            a.Gene,
+		Chromosome:      call.Chrom,
+		Position:        call.Pos,
+		Genotype:        call.Genotype(),
+		Importance:      gwasImportance(a.MLogP),
+		Label:           "Association",
+		Summary:         a.Trait,
+		Copies:          copies,
+		Zygosity:        zygosity(copies, call.Chrom),
+		RiskAllele:      allele,
+		ReportedAllele:  a.Allele,
+		Strand:          strand,
+		PValue:          a.PValue,
+		Effect:          a.Effect,
+		Studies:         a.Studies,
+		Citation:        citation(a),
+		StudyTitle:      a.Study,
+		PubMedID:        a.PubMed,
+		URL:             gwasURL(a.RSID),
+		TraitCategories: ref.traitCategories(a.Trait),
 	}
 	if a.HasRiskAF {
 		af := a.RiskAF
@@ -379,7 +396,7 @@ func zygosity(copies int, chrom string) string {
 	return "homozygous"
 }
 
-func clinvarFinding(call genome.Call, r *clinvar.Record, copies int) Finding {
+func clinvarFinding(call genome.Call, r *clinvar.Record, copies int, ref *Reference) Finding {
 	f := Finding{
 		ID:           "clinvar:" + strconv.FormatInt(r.VariationID, 10),
 		Source:       SourceClinVar,
@@ -407,6 +424,7 @@ func clinvarFinding(call genome.Call, r *clinvar.Record, copies int) Finding {
 		f.AlleleFreq = &af
 	}
 	f.Zygosity = zygosity(copies, call.Chrom)
+	ref.clinvarDetail(&f, r, copies)
 	return f
 }
 
@@ -424,7 +442,8 @@ type Filter struct {
 	MinStars   int      // ClinVar review stars
 	Zygosity   string   // "heterozygous" or "homozygous" (includes hemizygous); ClinVar and GWAS
 	Chromosome string
-	HideRare   bool // hide ClinVar findings of rare variants
+	HideRare   bool   // hide ClinVar findings of rare variants
+	Category   string // GWAS trait category
 }
 
 func set(list []string) map[string]bool {
@@ -465,6 +484,8 @@ func (f Filter) Apply(in []Finding) []Finding {
 		case f.Chromosome != "" && !strings.EqualFold(x.Chromosome, f.Chromosome):
 			continue
 		case f.HideRare && cv && x.Rare:
+			continue
+		case f.Category != "" && !slices.Contains(x.TraitCategories, f.Category):
 			continue
 		case q != "" && !matches(x, q):
 			continue
@@ -563,12 +584,15 @@ type Stats struct {
 	Attention  int     `json:"attention"` // pathogenic or likely pathogenic
 	Classes    []Count `json:"classes"`
 	Levels     []Count `json:"levels"`
-	Check      Check   `json:"check"`
+	// TraitCategories counts GWAS findings per category, largest first. It
+	// is empty without the trait category catalogue.
+	TraitCategories []Count `json:"trait_categories"`
+	Check           Check   `json:"check"`
 }
 
 // Summarize counts findings by source, class and level.
 func Summarize(fs []Finding, g *genome.Genome, chk Check) Stats {
-	s := Stats{GenomeSNPs: g.Len(), Findings: len(fs), Check: chk}
+	s := Stats{GenomeSNPs: g.Len(), Findings: len(fs), Check: chk, TraitCategories: []Count{}}
 	if g != nil {
 		for _, c := range g.Calls {
 			if c.NoCall() {
@@ -576,8 +600,11 @@ func Summarize(fs []Finding, g *genome.Genome, chk Check) Stats {
 			}
 		}
 	}
-	classes, levels := map[string]int{}, map[string]int{}
+	classes, levels, cats := map[string]int{}, map[string]int{}, map[string]int{}
 	for i := range fs {
+		for _, c := range fs[i].TraitCategories {
+			cats[c]++
+		}
 		switch fs[i].Source {
 		case SourceClinVar:
 			s.ClinVar++
@@ -598,6 +625,16 @@ func Summarize(fs []Finding, g *genome.Genome, chk Check) Stats {
 	for _, l := range clinpgx.Levels {
 		s.Levels = append(s.Levels, Count{Name: l, Label: "Level " + l, Count: levels[l]})
 	}
+	for c, n := range cats {
+		s.TraitCategories = append(s.TraitCategories, Count{Name: c, Label: c, Count: n})
+	}
+	sort.Slice(s.TraitCategories, func(i, j int) bool {
+		a, b := s.TraitCategories[i], s.TraitCategories[j]
+		if a.Count != b.Count {
+			return a.Count > b.Count
+		}
+		return a.Name < b.Name
+	})
 	return s
 }
 

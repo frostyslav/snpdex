@@ -65,6 +65,9 @@ type Record struct {
 	ReviewStatus string // ClinVar's wording, for example "criteria provided, single submitter"
 	Stars        int    // review status as ClinVar's 0-4 gold stars
 	Conditions   []string
+	// ConditionIDs holds the database IDs of each condition, in the same order
+	// as Conditions, for example ["MedGen:C0035334", "MONDO:MONDO:0019200"].
+	ConditionIDs [][]string
 	MaxAF        float64 // highest population allele frequency reported, if HasAF
 	HasAF        bool
 }
@@ -182,8 +185,8 @@ func parseLine(line string) (*Record, bool) {
 		Class:        class,
 		ReviewStatus: words(info["CLNREVSTAT"]),
 		Stars:        Stars(info["CLNREVSTAT"]),
-		Conditions:   conditions(info["CLNDN"]),
 	}
+	rec.Conditions, rec.ConditionIDs = conditions(info["CLNDN"], info["CLNDISDB"])
 	for _, k := range []string{"AF_ESP", "AF_EXAC", "AF_TGP"} {
 		if v, err := strconv.ParseFloat(info[k], 64); err == nil {
 			if !rec.HasAF || v > rec.MaxAF {
@@ -232,21 +235,42 @@ func genes(s string) []string {
 	return out
 }
 
-func conditions(s string) []string {
+// conditions splits CLNDN, the condition names, and CLNDISDB, the database IDs
+// of the same conditions, which are lists with one entry per condition. It
+// drops unnamed conditions and repeated names. The IDs are nil when the two
+// lists do not line up.
+func conditions(names, dbs string) ([]string, [][]string) {
+	nameList := strings.Split(names, "|")
+	var dbList []string
+	if dbs != "" {
+		dbList = strings.Split(dbs, "|")
+	}
+	aligned := len(dbList) == len(nameList)
 	var out []string
+	var ids [][]string
 	seen := map[string]bool{}
-	for _, c := range strings.Split(s, "|") {
+	for i, c := range nameList {
 		c = words(c)
 		switch strings.ToLower(c) {
 		case "", "not provided", "not specified", "see cases":
 			continue
 		}
-		if !seen[c] {
-			seen[c] = true
-			out = append(out, c)
+		if seen[c] {
+			continue
 		}
+		seen[c] = true
+		out = append(out, c)
+		var entry []string
+		if aligned {
+			for _, id := range strings.Split(dbList[i], ",") {
+				if id = strings.TrimSpace(id); id != "" {
+					entry = append(entry, id)
+				}
+			}
+		}
+		ids = append(ids, entry)
 	}
-	return out
+	return out, ids
 }
 
 // Stars converts a ClinVar review status to its 0-4 gold stars, following

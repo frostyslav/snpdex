@@ -10,10 +10,14 @@ import (
 	"time"
 
 	"github.com/frostyslav/snpdex/internal/analysis"
+	"github.com/frostyslav/snpdex/internal/catalog"
+	"github.com/frostyslav/snpdex/internal/clingen"
 	"github.com/frostyslav/snpdex/internal/clinpgx"
 	"github.com/frostyslav/snpdex/internal/clinvar"
+	"github.com/frostyslav/snpdex/internal/efo"
 	"github.com/frostyslav/snpdex/internal/genome"
 	"github.com/frostyslav/snpdex/internal/gwas"
+	"github.com/frostyslav/snpdex/internal/medgen"
 )
 
 var ctx = context.Background()
@@ -57,6 +61,12 @@ func hbb() clinvar.Record {
 	return clinvar.Record{VariationID: 15333, RSID: "rs334", Chrom: "11", Pos: 5248232, Ref: "T", Alt: "A",
 		Genes: []string{"HBB"}, Significance: "Pathogenic", Class: clinvar.Pathogenic, ReviewStatus: "reviewed by expert panel",
 		Stars: 3, Conditions: []string{"Sickle cell anemia"}, MaxAF: 0.01, HasAF: true}
+}
+
+func hbbWithIDs() clinvar.Record {
+	r := hbb()
+	r.ConditionIDs = [][]string{{"MedGen:C0002895", "MONDO:MONDO:0011382"}}
+	return r
 }
 
 func cyp() clinpgx.Annotation {
@@ -295,6 +305,10 @@ func TestGWASMergesStudies(t *testing.T) {
 	}
 }
 
+// dropVersion2 undoes the schema changes of migration 2.
+const dropVersion2 = `DROP TABLE trait_category; DROP TABLE inheritance; DROP TABLE clingen_validity;
+	ALTER TABLE clinvar DROP COLUMN condition_ids;`
+
 // A database written before GWAS support has schema version 1 and keeps its
 // data when opened.
 func TestMigratesFromVersion1(t *testing.T) {
@@ -304,7 +318,7 @@ func TestMigratesFromVersion1(t *testing.T) {
 		t.Fatal(err)
 	}
 	saveGenome(t, db, "rs334\t11\t5248232\tAT\n")
-	if _, err := db.sql.ExecContext(ctx, "DROP TABLE gwas_association; DROP TABLE gwas_study; PRAGMA user_version = 1"); err != nil {
+	if _, err := db.sql.ExecContext(ctx, "DROP TABLE gwas_association; DROP TABLE gwas_study; "+dropVersion2+" PRAGMA user_version = 1"); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.Close()
@@ -326,6 +340,36 @@ func TestMigratesFromVersion1(t *testing.T) {
 	}
 }
 
+// A database written before the catalogue selection keeps its ClinVar
+// records, now without condition IDs.
+func TestMigratesFromVersion2(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveGenome(t, db, "rs334\t11\t5248232\tAT\n")
+	if _, err := db.ReplaceClinVar(ctx, SourceInfo{UpdatedAt: time.Now()}, clinvarRecords(hbbWithIDs())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.ExecContext(ctx, dropVersion2+" PRAGMA user_version = 2"); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	db, err = OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	recs, err := db.ClinVarForGenome(ctx)
+	if err != nil || len(recs) != 1 || len(recs[0].ConditionIDs) != 0 {
+		t.Errorf("records after migration: %+v, %v", recs, err)
+	}
+	if _, err := db.Inheritance(ctx); err != nil {
+		t.Errorf("inheritance table missing after migration: %v", err)
+	}
+}
+
 func TestRefusesNewerSchema(t *testing.T) {
 	dir := t.TempDir()
 	db, err := OpenDB(dir)
@@ -338,5 +382,92 @@ func TestRefusesNewerSchema(t *testing.T) {
 	_ = db.Close()
 	if _, err := OpenDB(dir); err == nil {
 		t.Error("want an error for a database from a newer snpdex")
+	}
+}
+
+func TestCatalogSelection(t *testing.T) {
+	db := newStore(t).DB
+	got, err := db.SelectedCatalogs(ctx)
+	if err != nil || strings.Join(got, ",") != strings.Join(catalog.Defaults(), ",") {
+		t.Fatalf("before any choice: %v, %v; want the defaults", got, err)
+	}
+	// Saved in download order, without duplicates.
+	if err := db.SaveSelectedCatalogs(ctx, []string{catalog.GWAS, catalog.ClinVar, catalog.GWAS}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := db.SelectedCatalogs(ctx); strings.Join(got, ",") != "clinvar,gwas" {
+		t.Errorf("selected = %v", got)
+	}
+	// Choosing nothing is a choice.
+	if err := db.SaveSelectedCatalogs(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := db.SelectedCatalogs(ctx); len(got) != 0 {
+		t.Errorf("selected = %v, want none", got)
+	}
+	if err := db.SaveSelectedCatalogs(ctx, []string{"snpedia"}); err == nil {
+		t.Error("want an error for an unknown catalogue")
+	}
+	// The selection is not data: it must not make the findings rebuild.
+	before, _ := db.Generation(ctx)
+	_ = db.SaveSelectedCatalogs(ctx, []string{catalog.ClinVar})
+	if after, _ := db.Generation(ctx); after != before {
+		t.Errorf("generation changed from %d to %d", before, after)
+	}
+}
+
+func TestEnrichmentCatalogues(t *testing.T) {
+	s := newStore(t)
+	saveGenome(t, s.DB, "rs334\t11\t5248232\tAT\n")
+	src := SourceInfo{UpdatedAt: time.Now()}
+	if _, err := s.DB.ReplaceClinVar(ctx, src, clinvarRecords(hbbWithIDs())); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.DB.ReplaceInheritance(ctx, src, []medgen.Inheritance{{CUI: "C0002895", Mode: medgen.AutosomalRecessive}}); err != nil || n != 1 {
+		t.Fatalf("inheritance: %d, %v", n, err)
+	}
+	cur := clingen.Curation{Gene: "HBB", MondoID: "MONDO:0011382", Disease: "sickle cell disease", MOI: medgen.AutosomalRecessive, Classification: "Definitive"}
+	if _, err := s.DB.ReplaceClinGen(ctx, src, []clingen.Curation{cur}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.ReplaceGWAS(ctx, src, gwasRecords(malaria())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.ReplaceTraitCategories(ctx, src, []efo.Mapping{{Trait: "malaria", Category: "Infectious disease"}}); err != nil {
+		t.Fatal(err)
+	}
+	snap := s.Snapshot(ctx)
+	if snap.Err != nil {
+		t.Fatal(snap.Err)
+	}
+	var sawClinVar, sawGWAS bool
+	for _, f := range snap.Findings {
+		switch f.Source {
+		case analysis.SourceClinVar:
+			sawClinVar = true
+			if strings.Join(f.Inheritance, ",") != "Autosomal recessive" || f.Implication != analysis.ImplCarrier ||
+				len(f.Validity) != 1 || f.Validity[0].Classification != "Definitive" {
+				t.Errorf("clinvar finding = %+v", f)
+			}
+		case analysis.SourceGWAS:
+			sawGWAS = true
+			if strings.Join(f.TraitCategories, ",") != "Infectious disease" {
+				t.Errorf("gwas finding categories = %v", f.TraitCategories)
+			}
+		}
+	}
+	if !sawClinVar || !sawGWAS {
+		t.Fatalf("findings = %+v", snap.Findings)
+	}
+	if got := snap.Stats.TraitCategories; len(got) != 1 || got[0].Name != "Infectious disease" || got[0].Count != 1 {
+		t.Errorf("category counts = %+v", got)
+	}
+	// A new import replaces the old rows.
+	if _, err := s.DB.ReplaceInheritance(ctx, src, []medgen.Inheritance{{CUI: "C0000001", Mode: medgen.AutosomalDominant}}); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := s.DB.Inheritance(ctx)
+	if len(m) != 1 || m["C0000001"][0] != medgen.AutosomalDominant {
+		t.Errorf("inheritance after replace = %v", m)
 	}
 }

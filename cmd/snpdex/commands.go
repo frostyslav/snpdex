@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/frostyslav/snpdex/internal/analysis"
+	"github.com/frostyslav/snpdex/internal/catalog"
 	"github.com/frostyslav/snpdex/internal/genome"
 	"github.com/frostyslav/snpdex/internal/server"
 	"github.com/frostyslav/snpdex/internal/store"
@@ -36,9 +38,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	maxMB := fs.Int64("max-upload-mb", 256, "largest raw data upload to accept, in MB")
 	metrics := fs.Bool("metrics", false, "serve Prometheus metrics at /metrics")
 	level := fs.String("log-level", envOr("SNPDEX_LOG_LEVEL", "info"), "debug, info, warn or error")
-	clinvarURL := fs.String("clinvar-url", envOr("SNPDEX_CLINVAR_URL", update.DefaultClinVarURL), "ClinVar GRCh37 VCF to download")
-	clinpgxURL := fs.String("clinpgx-url", envOr("SNPDEX_CLINPGX_URL", update.DefaultClinPGxURL), "ClinPGx clinical annotations zip to download")
-	gwasURL := fs.String("gwas-url", envOr("SNPDEX_GWAS_URL", update.DefaultGWASURL), "GWAS Catalog associations zip to download")
+	urls := urlFlags(fs)
 	var hosts stringList
 	fs.Var(&hosts, "allowed-host", "accept this Host header besides localhost (repeatable; * accepts any)")
 	if err := fs.Parse(args); err != nil {
@@ -63,9 +63,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		DataDir:      *dir,
 		OllamaURL:    *ollamaURL,
 		UserAgent:    userAgent(),
-		ClinVarURL:   *clinvarURL,
-		ClinPGxURL:   *clinpgxURL,
-		GWASURL:      *gwasURL,
+		URLs:         urls(),
 		MaxUpload:    *maxMB << 20,
 		Metrics:      *metrics,
 		AllowedHosts: hosts,
@@ -235,23 +233,18 @@ func needsValue(name string) bool {
 func cmdUpdate(args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("update", stderr)
 	dir := dataDirFlag(fs)
-	only := fs.String("only", "", "update one source: clinvar, clinpgx or gwas")
-	cvFile := fs.String("clinvar-file", "", "import this ClinVar GRCh37 VCF (.vcf or .vcf.gz) instead of downloading it")
-	pgxFile := fs.String("clinpgx-file", "", "import this ClinPGx clinicalAnnotations.zip instead of downloading it")
-	gwasFile := fs.String("gwas-file", "", "import this GWAS Catalog associations zip (gwas-catalog-associations_ontology-annotated-full.zip) instead of downloading it")
-	cvURL := fs.String("clinvar-url", envOr("SNPDEX_CLINVAR_URL", update.DefaultClinVarURL), "ClinVar GRCh37 VCF to download")
-	pgxURL := fs.String("clinpgx-url", envOr("SNPDEX_CLINPGX_URL", update.DefaultClinPGxURL), "ClinPGx clinical annotations zip to download")
-	gwasURL := fs.String("gwas-url", envOr("SNPDEX_GWAS_URL", update.DefaultGWASURL), "GWAS Catalog associations zip to download")
+	only := fs.String("only", "", "download only these catalogues, comma separated ("+strings.Join(catalog.IDs(), ", ")+"); the default is the selection made in the web interface")
+	files := fileFlags(fs)
+	urls := urlFlags(fs)
 	if err := fs.Parse(reorder(args)); err != nil {
 		return err
 	}
 	var sources []string
-	switch *only {
-	case "":
-	case store.SourceClinVar, store.SourceClinPGx, store.SourceGWAS:
-		sources = []string{*only}
-	default:
-		return usageError("--only must be clinvar, clinpgx or gwas")
+	if *only != "" {
+		var err error
+		if sources, err = catalog.Normalize(strings.Split(*only, ",")); err != nil {
+			return usageError("--only: " + err.Error())
+		}
 	}
 
 	db, err := store.OpenDB(*dir)
@@ -263,9 +256,17 @@ func cmdUpdate(args []string, stdout, stderr io.Writer) error {
 	defer stop()
 
 	u := update.New(db, userAgent(), *dir)
-	u.ClinVarURL, u.ClinPGxURL, u.GWASURL = *cvURL, *pgxURL, *gwasURL
+	u.URLs = urls()
+	if len(sources) == 0 {
+		if sources, err = db.SelectedCatalogs(ctx); err != nil {
+			return err
+		}
+		if len(sources) == 0 {
+			return usageError("no catalogues are selected; select some in the web interface or use --only")
+		}
+	}
 	var lastLine string
-	err = u.Run(ctx, update.Options{Sources: sources, ClinVarFile: *cvFile, ClinPGxFile: *pgxFile, GWASFile: *gwasFile}, func(p update.Progress) {
+	err = u.Run(ctx, update.Options{Sources: sources, Files: files()}, func(p update.Progress) {
 		line := progressLine(p)
 		if line != "" && line != lastLine {
 			lastLine = line
@@ -277,6 +278,43 @@ func cmdUpdate(args []string, stdout, stderr io.Writer) error {
 		return nil
 	}
 	return err
+}
+
+// urlFlags defines --<id>-url for every catalogue, with $SNPDEX_<ID>_URL as
+// the default. The returned function gives the URLs that were set.
+func urlFlags(fs *flag.FlagSet) func() map[string]string {
+	vals := map[string]*string{}
+	for _, c := range catalog.All {
+		env := "SNPDEX_" + strings.ToUpper(c.ID) + "_URL"
+		vals[c.ID] = fs.String(c.ID+"-url", os.Getenv(env), c.Name+" file to download instead of "+c.URL+" (or set $"+env+")")
+	}
+	return func() map[string]string {
+		out := map[string]string{}
+		for id, v := range vals {
+			if *v != "" {
+				out[id] = *v
+			}
+		}
+		return out
+	}
+}
+
+// fileFlags defines --<id>-file for every catalogue. The returned function
+// gives the files that were set.
+func fileFlags(fs *flag.FlagSet) func() map[string]string {
+	vals := map[string]*string{}
+	for _, c := range catalog.All {
+		vals[c.ID] = fs.String(c.ID+"-file", "", "import this local copy of the "+c.Name+" file instead of downloading it")
+	}
+	return func() map[string]string {
+		out := map[string]string{}
+		for id, v := range vals {
+			if *v != "" {
+				out[id] = *v
+			}
+		}
+		return out
+	}
 }
 
 // progressLine prints at most one line per 10% of a download and per step.

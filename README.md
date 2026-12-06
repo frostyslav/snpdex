@@ -21,9 +21,9 @@ uploaded.
 - Imports raw data from 23andMe, AncestryDNA, MyHeritage and FamilyTreeDNA.
   The format, delimiter and column layout are detected from the content, and
   `.zip` and `.gz` downloads work as they are.
-- Downloads the GRCh37 release of ClinVar, the ClinPGx clinical annotations and
-  the GWAS Catalog associations in one step, about 300 MB, and checks ClinVar's
-  MD5 checksum.
+- Downloads the catalogues you select, and checks ClinVar's MD5 checksum. The
+  web interface lists every catalogue with its size and licence, and you can
+  untick any of them; see [Catalogues](#catalogues).
 - **Health findings (ClinVar):** variants you carry that ClinVar classifies as
   pathogenic, likely pathogenic, conflicting with a pathogenic submission, risk
   factor, drug response or protective. Each shows the number of copies, the
@@ -50,6 +50,28 @@ uploaded.
 Chip files, ClinVar and ClinPGx all report alleles on the plus strand, so
 snpdex compares their alleles directly. GWAS Catalog risk alleles need one more
 step; see [GWAS risk alleles and strand](#gwas-risk-alleles-and-strand).
+
+## Catalogues
+A catalogue is one downloadable data set. These are available:
+| Catalogue | Adds | Download | Default |
+|---|---|---|---|
+| ClinVar | Health findings | 200 MB | yes |
+| ClinPGx | Medicine findings | 2 MB | yes |
+| GWAS Catalog | Trait associations | 75 MB | yes |
+| GWAS trait categories | A category filter on the Traits tab, such as "Cancer" or "Lipid or lipoprotein measurement". It covers about 90% of associations; traits the file does not list have no category. | 20 MB | yes |
+| MedGen inheritance | Inheritance of each ClinVar condition. With it, one copy of a pathogenic variant of a recessive condition reads "most likely a carrier", and a dominant one "may be affected". When a variant's conditions list both modes, or the mode is X-linked, snpdex gives no verdict. | 18 MB | yes |
+| ClinGen gene-disease validity | ClinGen's verdict (definitive, disputed, ...) on the gene and condition behind a ClinVar finding. It also supplies the inheritance when MedGen has none. | 2 MB | no |
+Tick the catalogues in **Data** in the web interface. The choice is stored in
+the database and decides what the next update downloads, including
+`snpdex update`. Selecting an add-on selects the catalogue it needs, unless
+that is already downloaded. Unticking a catalogue stops updating it; the data
+already downloaded stays until you replace it. The two add-ons that read
+ClinVar's condition IDs need a ClinVar download made with this version.
+
+To add a catalogue, add an entry to `catalog.All` in `internal/catalog`, an
+importer to `internal/update` and the tables it fills to `internal/store`. The
+web interface, `--only` and the `--<id>-url` and `--<id>-file` flags pick it up
+from the registry.
 
 ## GWAS risk alleles and strand
 
@@ -104,7 +126,7 @@ the reference data from the web interface.
 |---|---|
 | `snpdex serve` | Web interface. Listens on `127.0.0.1:8080` by default. |
 | `snpdex import FILE` | Imports a raw data file and reports no-calls, indels, duplicates and unreadable rows. |
-| `snpdex update` | Downloads ClinVar, ClinPGx and the GWAS Catalog. `--only clinvar`, `--only clinpgx` or `--only gwas` updates one; `--clinvar-file`, `--clinpgx-file` and `--gwas-file` import local copies for offline use. |
+| `snpdex update` | Downloads the selected catalogues. `--only clinvar,gwas` downloads the ones you name instead; `--<id>-file`, for example `--clinvar-file`, imports a local copy for offline use, and `--<id>-url` changes the download location. |
 | `snpdex stats` | Prints a summary and your most important findings. |
 | `snpdex convert FILE` | Writes the file as a sorted TSV: rsid, chromosome, position, genotype. |
 | `snpdex healthcheck` | Checks a running server. Used by the Docker health check. |
@@ -225,7 +247,7 @@ changes.
   rebinding attacks from web pages. Use `--allowed-host` to allow other names.
 - Cross-site requests that change state are rejected. A strict Content
   Security Policy is set, and the interface loads nothing from CDNs.
-- snpdex contacts only NCBI, ClinPGx and EMBL-EBI, to download public files, and your
+- snpdex contacts only NCBI, ClinPGx, ClinGen and EMBL-EBI, to download public files, and your
   Ollama server if you use the AI features. Nothing about your genome is sent
   to them. The interface says what is sent to Ollama.
 - Request logs record paths, never query strings, because searches can name
@@ -251,6 +273,16 @@ snpdex contains no third-party data; it downloads it to your machine.
   the download is about 75 MB and holds 1.2 million rows. Importing it needs
   little memory, because rows go straight into the database.
 
+- **MedGen** is public NCBI data. Its inheritance relations come from OMIM
+  records that NCBI redistributes; snpdex reads only the inheritance mode of
+  each condition.
+- **ClinGen** data is released under
+  [CC0](https://clinicalgenome.org/docs/terms-of-use/); attribution is
+  requested.
+- The GWAS trait category file comes from the same
+  [FTP site](https://ftp.ebi.ac.uk/pub/databases/gwas/releases/latest/) and
+  under the same terms as the catalog.
+
 ## Development
 
 ```sh
@@ -274,6 +306,10 @@ SNPDEX_GWAS_ZIP=gwas-catalog-associations_ontology-annotated-full.zip go test ./
 | `internal/clinvar` | Reading the ClinVar VCF and classifying records |
 | `internal/clinpgx` | Reading ClinPGx clinical annotations |
 | `internal/gwas` | Reading GWAS Catalog associations |
+| `internal/efo` | Reading the GWAS trait categories |
+| `internal/medgen` | Reading MedGen inheritance modes |
+| `internal/clingen` | Reading ClinGen gene-disease validity |
+| `internal/catalog` | The list of catalogues, their sizes, licences and defaults |
 | `internal/store` | SQLite database and cached findings |
 | `internal/update` | Downloading and importing the reference data |
 | `internal/analysis` | Matching, filters, sorting, statistics |
