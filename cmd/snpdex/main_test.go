@@ -67,7 +67,7 @@ func TestConvertWritesSortedTSV(t *testing.T) {
 }
 
 func TestUsageErrors(t *testing.T) {
-	for _, args := range [][]string{{}, {"nope"}, {"import"}, {"crawl"}, {"update", "--only", "snpedia"}} {
+	for _, args := range [][]string{{}, {"nope"}, {"import"}, {"crawl"}, {"update", "--only", "nope"}} {
 		if code, _, _ := runCLI(t, args...); code != 2 {
 			t.Errorf("%v: code %d, want 2", args, code)
 		}

@@ -128,6 +128,9 @@ func (s *Store) build(ctx context.Context, gen int64) (*Snapshot, error) {
 	if ref.Validity, err = s.DB.ClinGen(ctx); err != nil {
 		return nil, fmt.Errorf("loading ClinGen: %w", err)
 	}
+	if ref.SNPedia, err = s.DB.SNPediaForGenome(ctx); err != nil {
+		return nil, fmt.Errorf("loading SNPedia: %w", err)
+	}
 	fs, chk := analysis.BuildWith(g, cv, pgx, gw, ref)
 	byID := make(map[string]int, len(fs))
 	for i := range fs {

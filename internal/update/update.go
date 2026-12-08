@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/md5" //nolint:gosec // ClinVar publishes MD5 checksums; this detects corrupt downloads, not tampering
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"github.com/frostyslav/snpdex/internal/efo"
 	"github.com/frostyslav/snpdex/internal/gwas"
 	"github.com/frostyslav/snpdex/internal/medgen"
+	"github.com/frostyslav/snpdex/internal/snpedia"
 	"github.com/frostyslav/snpdex/internal/store"
 )
 
@@ -36,6 +38,9 @@ const (
 	maxEFO     = 1 << 30  // about 20 MB
 	maxMedGen  = 2 << 30  // about 18 MB
 	maxClinGen = 64 << 20 // about 1.1 MB
+	maxSNPedia = 1 << 30  // about 27 MB, compressed
+	// maxSNPediaDB limits the unpacked database, which is about 167 MB.
+	maxSNPediaDB = 2 << 30
 )
 
 // Progress is a snapshot of a running update.
@@ -165,6 +170,7 @@ func (u *Updater) importers() map[string]func(ctx context.Context, file string) 
 		catalog.EFO:     u.efo,
 		catalog.MedGen:  u.medGen,
 		catalog.ClinGen: u.clinGen,
+		catalog.SNPedia: u.snpedia,
 	}
 }
 
@@ -497,4 +503,102 @@ func (u *Updater) clinGen(ctx context.Context, file string) (Done, error) {
 	}
 	u.set(func(p *Progress) { p.Records = n })
 	return Done{Source: catalog.ClinGen, Version: src.Version, Records: n}, nil
+}
+
+// snpedia imports SNPedia's genotype ratings. The download is a gzipped SQLite
+// file; a local file may be gzipped or not. A download from the default
+// address is checked against the checksum of the pinned release.
+func (u *Updater) snpedia(ctx context.Context, file string) (Done, error) {
+	path, src, cleanup, err := u.fetch(ctx, catalog.SNPedia, file, maxSNPedia)
+	if err != nil {
+		return Done{}, err
+	}
+	defer cleanup()
+	if file == "" && u.URL(catalog.SNPedia) == catalog.SNPediaURL {
+		got, err := fileSHA256(path)
+		if err != nil {
+			return Done{}, err
+		}
+		if got != catalog.SNPediaSHA256 {
+			return Done{}, fmt.Errorf("checksum mismatch: downloaded %s, expected %s; try again", got, catalog.SNPediaSHA256)
+		}
+	}
+	db, unpacked, err := u.unpackSNPedia(path)
+	if err != nil {
+		return Done{}, err
+	}
+	defer unpacked()
+	u.importing(catalog.SNPedia)
+	var gs []snpedia.Genotype
+	rel, err := snpedia.ReadDB(db, func(g *snpedia.Genotype) error {
+		if len(gs)%1000 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := len(gs)
+			u.set(func(p *Progress) { p.Records = n })
+		}
+		gs = append(gs, *g)
+		return nil
+	})
+	if err != nil {
+		return Done{}, err
+	}
+	if len(gs) == 0 {
+		return Done{}, snpedia.ErrNoGenotypes
+	}
+	if rel.Version != "" {
+		src.Version = rel.Version
+	}
+	n, err := u.DB.ReplaceSNPedia(ctx, src, gs)
+	if err != nil {
+		return Done{}, err
+	}
+	u.set(func(p *Progress) { p.Records = n })
+	return Done{Source: catalog.SNPedia, Version: src.Version, Records: n}, nil
+}
+
+// unpackSNPedia returns the path of the SQLite file inside path, which may be
+// gzipped, and a function that removes any file it made.
+func (u *Updater) unpackSNPedia(path string) (string, func(), error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", func() {}, err
+	}
+	defer func() { _ = f.Close() }()
+	gzr, err := gzip.NewReader(f)
+	if err != nil {
+		return path, func() {}, nil // not gzipped: use it as it is
+	}
+	defer func() { _ = gzr.Close() }()
+	tmp, err := os.CreateTemp(u.TempDir, ".snpedia-*.sqlite")
+	if err != nil {
+		return "", func() {}, err
+	}
+	remove := func() { _ = os.Remove(tmp.Name()) }
+	n, err := io.Copy(tmp, io.LimitReader(gzr, maxSNPediaDB+1))
+	if err == nil && n > maxSNPediaDB {
+		err = errTooLarge
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		remove()
+		return "", func() {}, fmt.Errorf("unpacking the SNPedia file: %w", err)
+	}
+	return tmp.Name(), remove, nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

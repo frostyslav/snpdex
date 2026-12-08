@@ -18,6 +18,7 @@ import (
 	"github.com/frostyslav/snpdex/internal/genome"
 	"github.com/frostyslav/snpdex/internal/gwas"
 	"github.com/frostyslav/snpdex/internal/medgen"
+	"github.com/frostyslav/snpdex/internal/snpedia"
 )
 
 var ctx = context.Background()
@@ -309,6 +310,9 @@ func TestGWASMergesStudies(t *testing.T) {
 const dropVersion2 = `DROP TABLE trait_category; DROP TABLE inheritance; DROP TABLE clingen_validity;
 	ALTER TABLE clinvar DROP COLUMN condition_ids;`
 
+// dropVersion3 undoes the schema changes of migration 3.
+const dropVersion3 = `DROP TABLE snpedia_genotype;`
+
 // A database written before GWAS support has schema version 1 and keeps its
 // data when opened.
 func TestMigratesFromVersion1(t *testing.T) {
@@ -318,7 +322,7 @@ func TestMigratesFromVersion1(t *testing.T) {
 		t.Fatal(err)
 	}
 	saveGenome(t, db, "rs334\t11\t5248232\tAT\n")
-	if _, err := db.sql.ExecContext(ctx, "DROP TABLE gwas_association; DROP TABLE gwas_study; "+dropVersion2+" PRAGMA user_version = 1"); err != nil {
+	if _, err := db.sql.ExecContext(ctx, "DROP TABLE gwas_association; DROP TABLE gwas_study; "+dropVersion3+dropVersion2+" PRAGMA user_version = 1"); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.Close()
@@ -352,7 +356,7 @@ func TestMigratesFromVersion2(t *testing.T) {
 	if _, err := db.ReplaceClinVar(ctx, SourceInfo{UpdatedAt: time.Now()}, clinvarRecords(hbbWithIDs())); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.sql.ExecContext(ctx, dropVersion2+" PRAGMA user_version = 2"); err != nil {
+	if _, err := db.sql.ExecContext(ctx, dropVersion3+dropVersion2+" PRAGMA user_version = 2"); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.Close()
@@ -405,7 +409,7 @@ func TestCatalogSelection(t *testing.T) {
 	if got, _ := db.SelectedCatalogs(ctx); len(got) != 0 {
 		t.Errorf("selected = %v, want none", got)
 	}
-	if err := db.SaveSelectedCatalogs(ctx, []string{"snpedia"}); err == nil {
+	if err := db.SaveSelectedCatalogs(ctx, []string{"nope"}); err == nil {
 		t.Error("want an error for an unknown catalogue")
 	}
 	// The selection is not data: it must not make the findings rebuild.
@@ -469,5 +473,63 @@ func TestEnrichmentCatalogues(t *testing.T) {
 	m, _ := s.DB.Inheritance(ctx)
 	if len(m) != 1 || m["C0000001"][0] != medgen.AutosomalDominant {
 		t.Errorf("inheritance after replace = %v", m)
+	}
+}
+
+// A database written before SNPedia support has schema version 3.
+func TestMigratesFromVersion3(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveGenome(t, db, "rs334\t11\t5248232\tAT\n")
+	if _, err := db.sql.ExecContext(ctx, dropVersion3+" PRAGMA user_version = 3"); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	db, err = OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if g, err := db.LoadGenome(ctx); err != nil || g.Len() != 1 {
+		t.Errorf("genome after migration: %v, %v", g, err)
+	}
+	if _, err := db.ReplaceSNPedia(ctx, SourceInfo{UpdatedAt: time.Now()}, nil); err != nil {
+		t.Errorf("SNPedia table missing after migration: %v", err)
+	}
+}
+
+func TestSNPediaRoundTrip(t *testing.T) {
+	db, err := OpenDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	saveGenome(t, db, "rs334\t11\t5248232\tAT\nrs1\t1\t1\tAA\n")
+	gs := []snpedia.Genotype{
+		{RSID: "rs334", A1: "A", A2: "T", Magnitude: 3, Repute: "Bad", Summary: "sickle cell trait", Gene: "HBB", Orientation: "plus"},
+		{RSID: "rs334", A1: "T", A2: "T", Magnitude: 6.5, Repute: "Bad", Summary: "sickle cell disease", Gene: "HBB", Orientation: "plus"},
+		{RSID: "rs999", A1: "C", A2: "C", Magnitude: 1}, // not in the genome
+	}
+	n, err := db.ReplaceSNPedia(ctx, SourceInfo{Version: "2026-05-20", URL: "u", UpdatedAt: time.Now()}, gs)
+	if err != nil || n != 3 {
+		t.Fatalf("n = %d, err %v", n, err)
+	}
+	got, err := db.SNPediaForGenome(ctx)
+	if err != nil || len(got) != 2 || got[0] != gs[0] || got[1] != gs[1] {
+		t.Errorf("for genome = %+v, %v", got, err)
+	}
+	srcs, _ := db.Sources(ctx)
+	if len(srcs) != 1 || srcs[0].Name != SourceSNPedia || srcs[0].Records != 3 || srcs[0].Version != "2026-05-20" {
+		t.Errorf("sources = %+v", srcs)
+	}
+	// A second import replaces the first.
+	if n, err := db.ReplaceSNPedia(ctx, SourceInfo{UpdatedAt: time.Now()}, gs[:1]); err != nil || n != 1 {
+		t.Fatalf("n = %d, err %v", n, err)
+	}
+	if got, _ := db.SNPediaForGenome(ctx); len(got) != 1 {
+		t.Errorf("after replace = %+v", got)
 	}
 }

@@ -13,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/frostyslav/snpdex/internal/catalog"
 	"github.com/frostyslav/snpdex/internal/clinpgx"
 	"github.com/frostyslav/snpdex/internal/clinvar"
 	"github.com/frostyslav/snpdex/internal/genome"
 	"github.com/frostyslav/snpdex/internal/gwas"
+	"github.com/frostyslav/snpdex/internal/snpedia"
 	"github.com/frostyslav/snpdex/internal/store"
 )
 
@@ -128,7 +130,7 @@ func TestFindingsFilteringPagingAndSorting(t *testing.T) {
 	if out.Pages != 3 || len(out.Findings) != 1 || out.Findings[0].RSID != "rs4244285" {
 		t.Errorf("paging: %+v", out)
 	}
-	for _, bad := range []string{"sort=x", "order=up", "page=-1", "page_size=0", "min_stars=9", "source=snpedia", "zygosity=x"} {
+	for _, bad := range []string{"sort=x", "order=up", "page=-1", "page_size=0", "min_stars=9", "source=nope", "zygosity=x"} {
 		if code := getJSON(t, ts.URL+"/api/findings?"+bad, nil); code != 400 {
 			t.Errorf("%s: code %d, want 400", bad, code)
 		}
@@ -163,6 +165,46 @@ func TestGWASFindings(t *testing.T) {
 	}
 }
 
+func TestSNPediaFindings(t *testing.T) {
+	s, ts := newTestServer(t, "")
+	gs := []snpedia.Genotype{{RSID: "rs334", A1: "A", A2: "T", Magnitude: 3, Repute: "Bad", Summary: "sickle cell trait", Gene: "HBB", Orientation: "plus"}}
+	if _, err := s.store.DB.ReplaceSNPedia(context.Background(), store.SourceInfo{Version: "2026-05-20", URL: "u", UpdatedAt: time.Now()}, gs); err != nil {
+		t.Fatal(err)
+	}
+	s.store.Invalidate()
+	var out struct {
+		Total, Filtered int
+		Findings        []struct {
+			ID, Source, Label, Repute, Strand string
+			StrandBasis                       string `json:"strand_basis"`
+			Magnitude, Importance             float64
+		}
+	}
+	if code := getJSON(t, ts.URL+"/api/findings?source=snpedia", &out); code != 200 || out.Total != 4 || out.Filtered != 1 {
+		t.Fatalf("code=%d out=%+v", code, out)
+	}
+	f := out.Findings[0]
+	if f.ID != "snpedia:rs334-AT" || f.Label != "Magnitude 3" || f.Repute != "Bad" || f.Magnitude != 3 || f.Strand != "as reported" || f.StrandBasis != "orientation" {
+		t.Errorf("finding = %+v", f)
+	}
+	if code := getJSON(t, ts.URL+"/api/findings/"+f.ID, nil); code != 200 {
+		t.Errorf("detail code = %d", code)
+	}
+	var st struct{ Stats struct{ SNPedia int } }
+	getJSON(t, ts.URL+"/api/status", &st)
+	if st.Stats.SNPedia != 1 {
+		t.Errorf("stats = %+v", st)
+	}
+	res, err := http.Get(ts.URL + "/api/export?format=csv&source=snpedia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK || !strings.Contains(string(body), "SNPedia") || !strings.Contains(string(body), "sickle cell trait") {
+		t.Errorf("export: %d %s", res.StatusCode, body)
+	}
+}
 func TestFindingDetail(t *testing.T) {
 	_, ts := newTestServer(t, "")
 	var f struct {
@@ -302,7 +344,7 @@ func TestUpdateEndpoint(t *testing.T) {
 		_ = res.Body.Close()
 		return res.StatusCode
 	}
-	if c := post(`{"sources":["snpedia"]}`); c != http.StatusBadRequest {
+	if c := post(`{"sources":["nope"]}`); c != http.StatusBadRequest {
 		t.Errorf("unknown source: %d", c)
 	}
 	if c := post(`{"sources":["clinpgx"]}`); c != http.StatusAccepted {
@@ -484,12 +526,12 @@ func TestCatalogSelection(t *testing.T) {
 		}
 	}
 	getJSON(t, ts.URL+"/api/status", &status)
-	if len(status.Catalogs) != 6 || !status.Catalogs[5].Selected || status.Catalogs[1].Selected {
+	if len(status.Catalogs) != len(catalog.All) || !status.Catalogs[5].Selected || status.Catalogs[1].Selected {
 		t.Errorf("status catalogs = %+v", status.Catalogs)
 	}
 	// An add-on needs the catalogue it adds detail to, selected or downloaded.
 	for name, body := range map[string]string{
-		"unknown":         `{"selected":["snpedia"]}`,
+		"unknown":         `{"selected":["nope"]}`,
 		"missing partner": `{"selected":["efo"]}`,
 		"bad json":        `{`,
 	} {

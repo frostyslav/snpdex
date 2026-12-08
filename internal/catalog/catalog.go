@@ -21,6 +21,7 @@ const (
 	EFO     = "efo"
 	MedGen  = "medgen"
 	ClinGen = "clingen"
+	SNPedia = "snpedia"
 )
 
 // Catalog describes one catalogue.
@@ -105,7 +106,25 @@ var All = []Catalog{
 		SizeMB:      2,
 		Requires:    []string{ClinVar},
 	},
+	{
+		ID:          SNPedia,
+		Name:        "SNPedia genotype ratings",
+		Description: "SNPedia's community-written rating of what a genotype means (magnitude, good or bad, a summary). Not a clinical classification; only ratings that do not come from ClinVar are kept.",
+		License:     "CC BY-NC-SA 3.0, not for commercial use",
+		Link:        "https://www.snpedia.com/",
+		URL:         SNPediaURL,
+		SizeMB:      27,
+	},
 }
+
+// SNPediaURL is where the SNPedia cache is downloaded from. SNPedia has no
+// official data dump; this is a third-party scrape (genomics-commons/snpedia
+// on Hugging Face). The address names one commit, so the file cannot change
+// without a new snpdex release; update verifies it against SNPediaSHA256.
+const (
+	SNPediaURL    = "https://huggingface.co/datasets/genomics-commons/snpedia/resolve/69a745401a0d63acb71fc759b9e79f6d5da79dd9/snpedia.sqlite.gz"
+	SNPediaSHA256 = "bd940b624143d03427baf9b2572da07257631bd6fb8b584b5ed0961f07cad104"
+)
 
 // ByID returns the catalogue with the given ID.
 func ByID(id string) (Catalog, bool) {

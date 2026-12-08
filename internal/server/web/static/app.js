@@ -382,8 +382,10 @@
       { n: strongPgx, text: 'medicine findings with strong evidence (level 1-2)', c: 'var(--c-pgx)', apply: (f) => { f.source = 'clinpgx'; f.levels = new Set(['1A', '1B', '2A', '2B']); } },
       { n: count(st.classes, 'conflicting'), text: 'conflicting classifications', c: 'var(--c-conflicting)', apply: (f) => { f.source = 'clinvar'; f.classes = new Set(['conflicting']); } },
       { n: st.gwas, text: 'trait associations from the GWAS Catalog', c: 'var(--c-gwas)', apply: (f) => { f.source = 'gwas'; } },
+      ...st.snpedia > 0 ? [{ n: st.snpedia, text: 'genotype ratings from SNPedia', c: 'var(--c-snpedia)', apply: (f) => { f.source = 'snpedia'; } }] : [],
       { n: st.findings, text: 'findings in total', c: 'var(--line)', apply: () => {} },
     ];
+    $('tab-snpedia').hidden = !(st.snpedia > 0 || state.filters.source === 'snpedia');
     $('summary').replaceChildren(...tiles.map((t) => h('button', {
       class: 'tile', type: 'button', css: { '--c': t.c }, title: 'Show these findings',
       on: { click: () => { state.filters = blankFilters(); t.apply(state.filters); syncFilterInputs(); changed(); } },
@@ -481,6 +483,7 @@
 
   function colorOf(f) {
     if (f.source === 'gwas') return 'var(--c-gwas)';
+    if (f.source === 'snpedia') return 'var(--c-snpedia)';
     return f.source === 'clinpgx' ? 'var(--c-pgx)' : `var(--c-${f.class})`;
   }
 
@@ -505,6 +508,11 @@
             h('span', { class: 'sub' }, `risk allele ${f.risk_allele}, ${f.studies} ${f.studies === 1 ? 'study' : 'studies'}`,
               f.strand === 'converted' ? [' ', h('span', { class: 'tag', title: `Reported as ${f.reported_allele} on the minus strand`, text: 'strand converted' })] : null));
         }
+        if (f.source === 'snpedia') {
+          return h('td', { class: 'what' }, h('span', { text: f.summary }),
+            h('span', { class: 'sub' }, f.repute || 'Not rated good or bad',
+              f.strand === 'converted' ? [' ', h('span', { class: 'tag', title: `SNPedia writes ${f.reported_genotype} on the minus strand`, text: 'strand converted' })] : null));
+        }
         const conds = f.conditions || [];
         return h('td', { class: 'what' }, h('span', { text: conds[0] || 'No condition named' }),
           conds.length > 1 ? h('span', { class: 'sub', text: `and ${conds.length - 1} more` }) : null,
@@ -512,6 +520,7 @@
       }
       case 'evidence':
         if (f.source === 'gwas') return h('td', {}, h('span', { class: 'level gwas', title: 'p-value of the strongest study', text: 'p ' + f.p_value }));
+        if (f.source === 'snpedia') return h('td', {}, h('span', { class: 'level snpedia', title: 'SNPedia magnitude, from 0 to about 10', text: 'mag ' + f.magnitude }));
         return h('td', {}, f.source === 'clinpgx' ? h('span', { class: 'level', title: 'ClinPGx level of evidence, 1A strongest', text: f.level }) : stars(f.stars));
       case 'toggle':
         return h('td', { 'aria-hidden': 'true' }, h('span', { class: 'chev', text: '\u203a' }));
@@ -569,7 +578,7 @@
   // ------------------------------------------------------------- details ---
 
   function details(f) {
-    const facts = f.source === 'clinpgx' ? pgxFacts(f) : f.source === 'gwas' ? gwasFacts(f) : clinvarFacts(f);
+    const facts = f.source === 'clinpgx' ? pgxFacts(f) : f.source === 'gwas' ? gwasFacts(f) : f.source === 'snpedia' ? snpediaFacts(f) : clinvarFacts(f);
     return h('div', { class: 'detail' }, h('div', {}, facts), aiBox(f));
   }
 
@@ -636,6 +645,28 @@
       h('div', { class: 'links' },
         h('a', { class: 'btn small', href: f.url, target: '_blank', rel: 'noopener noreferrer', text: 'Open in the GWAS Catalog' }),
         f.pubmed_id ? h('a', { class: 'btn small', href: 'https://pubmed.ncbi.nlm.nih.gov/' + encodeURIComponent(f.pubmed_id) + '/', target: '_blank', rel: 'noopener noreferrer', text: 'Open the study in PubMed' }) : null),
+    ];
+  }
+  function snpediaFacts(f) {
+    const basis = { clinvar: "the alleles ClinVar lists at this variant", orientation: "SNPedia's orientation field for this variant", assumed: 'an assumption: SNPedia gives no strand for this variant' }[f.strand_basis] || '';
+    const items = [
+      ['Rating', f.repute ? `${f.repute}, magnitude ${f.magnitude}` : `magnitude ${f.magnitude}`],
+      ['Your genotype', `${f.genotype}, ${f.zygosity}`],
+      ['Strand', f.strand === 'converted'
+        ? `converted: SNPedia writes this genotype as ${f.reported_genotype}, which is the opposite (minus) strand. Decided from ${basis}.`
+        : `as written. Decided from ${basis}.`],
+      ['Position', `chromosome ${f.chromosome}, ${fmt.format(f.position)} (your file's build)`],
+    ];
+    return [
+      h('h3', { text: 'SNPedia genotype rating' }),
+      h('dl', {}, items.map(([k, v]) => [h('dt', { text: k }), h('dd', {}, v)])),
+      h('h3', { text: 'Summary' }),
+      h('p', { text: f.summary }),
+      h('div', { class: 'notice' }, h('p', { text: 'SNPedia is a wiki written by volunteers. Magnitude says how much SNPedia editors think the genotype matters; it is not a clinical classification and can be out of date. At A/T and C/G variants the strand cannot be checked against the alleles, so the rating may belong to the opposite genotype.' })),
+      h('div', { class: 'notice' }, h('p', {}, 'SNPedia content is licensed ',
+        h('a', { href: 'https://creativecommons.org/licenses/by-nc-sa/3.0/', target: '_blank', rel: 'noopener noreferrer', text: 'CC BY-NC-SA 3.0' }),
+        ': give credit to SNPedia, do not use it commercially, and share anything you build from it under the same licence.')),
+      h('div', { class: 'links' }, h('a', { class: 'btn small', href: f.url, target: '_blank', rel: 'noopener noreferrer', text: 'Open on SNPedia' })),
     ];
   }
   function pgxFacts(f) {
@@ -771,6 +802,7 @@
         h('p', {}, 'Tick the catalogues to download below; your choice is kept for later updates. A catalogue you untick stays in the table above until you replace it, but is no longer updated. ',
           'ClinVar releases monthly. snpdex keeps pathogenic, likely pathogenic, conflicting, risk, drug-response and protective classifications, and leaves out benign and uncertain ones. ',
           'The GWAS Catalog is kept by NHGRI-EBI; snpdex keeps associations with a p-value below 5\u00d710\u207b\u2078 that name one variant and one risk allele. ',
+          'SNPedia ratings are written by volunteers and licensed CC BY-NC-SA 3.0, which does not allow commercial use; snpdex keeps only ratings that do not come from ClinVar. ',
           'ClinPGx data is licensed ', h('a', { href: 'https://creativecommons.org/licenses/by-sa/4.0/', target: '_blank', rel: 'noopener noreferrer', text: 'CC BY-SA 4.0' }), '.'),
         updatePanel()));
   }
@@ -892,6 +924,7 @@
       case '2': setSource('clinvar'); break;
       case '3': setSource('clinpgx'); break;
       case '4': setSource('gwas'); break;
+      case '5': if (!$('tab-snpedia').hidden) setSource('snpedia'); break;
       case 'x': resetFilters(); break;
       case 'e': exportAs('csv'); break;
       case 'a': toggleChat(); break;

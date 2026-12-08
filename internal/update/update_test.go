@@ -6,10 +6,12 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/md5"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,8 +104,8 @@ const (
 )
 
 type fakeServer struct {
-	vcf, zip, gwas []byte
-	md5            string
+	vcf, zip, gwas, snpedia []byte
+	md5                     string
 }
 
 func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -122,6 +124,8 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(gzBytes([]byte(mgrel)))
 	case "/clingen.csv":
 		_, _ = w.Write([]byte(clingenCSV))
+	case "/snpedia.sqlite.gz":
+		_, _ = w.Write(f.snpedia)
 	default:
 		http.NotFound(w, r)
 	}
@@ -145,7 +149,7 @@ func setup(t *testing.T) (*Updater, *fakeServer, *store.Store) {
 	}
 	body := gz(t, vcf)
 	sum := md5.Sum(body)
-	fake := &fakeServer{vcf: body, zip: pgxZip(t), gwas: gwasZip(t), md5: hex.EncodeToString(sum[:])}
+	fake := &fakeServer{vcf: body, zip: pgxZip(t), gwas: gwasZip(t), snpedia: gzBytes(snpediaCache(t)), md5: hex.EncodeToString(sum[:])}
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 	u := New(st.DB, "snpdex-test", dir)
@@ -156,6 +160,7 @@ func setup(t *testing.T) (*Updater, *fakeServer, *store.Store) {
 		catalog.EFO:     srv.URL + "/efo.tsv",
 		catalog.MedGen:  srv.URL + "/mgrel.gz",
 		catalog.ClinGen: srv.URL + "/clingen.csv",
+		catalog.SNPedia: srv.URL + "/snpedia.sqlite.gz",
 	}
 	return u, fake, st
 }
@@ -313,7 +318,7 @@ func TestCancel(t *testing.T) {
 
 func TestUnknownSource(t *testing.T) {
 	u, _, _ := setup(t)
-	if err := u.Run(context.Background(), Options{Sources: []string{"snpedia"}}, nil); err == nil {
+	if err := u.Run(context.Background(), Options{Sources: []string{"nope"}}, nil); err == nil {
 		t.Error("want an error for an unknown source")
 	}
 }
@@ -342,5 +347,127 @@ func TestDownloadLimit(t *testing.T) {
 		if len(left) != 0 {
 			t.Errorf("%s: temporary files left: %v", name, left)
 		}
+	}
+}
+
+// snpediaCache returns a SNPedia cache with a rating for the genotype at rs334
+// and one for a ClinVar-derived page that must be left out.
+func snpediaCache(t *testing.T) []byte {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "cache.sqlite")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE pages (title TEXT PRIMARY KEY, category TEXT, content TEXT, scraped_at TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range [][3]string{
+		{"Rs334", "snp", "{{Rsnum\n|rsid=334\n|Gene=HBB\n|Orientation=plus\n}}"},
+		{"Rs334(A;T)", "genotype", "{{Genotype\n|rsid=334\n|allele1=A\n|allele2=T\n|magnitude=3\n|repute=Bad\n|summary=sickle cell trait\n}}"},
+		{"Rs334(T;T)", "genotype", "{{Genotype\n|rsid=334\n|allele1=T\n|allele2=T\n|magnitude=6\n|repute=Bad\n|summary=from ClinVar\n}}\nClinVar says so."},
+	} {
+		if _, err := db.Exec(`INSERT INTO pages VALUES (?, ?, ?, '2026-05-20T22:11:57+00:00')`, p[0], p[1], p[2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestSNPedia(t *testing.T) {
+	u, _, st := setup(t)
+	ctx := context.Background()
+	if err := u.Run(ctx, Options{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var last Progress
+	if err := u.Run(ctx, Options{Sources: []string{catalog.SNPedia}}, func(p Progress) { last = p }); err != nil {
+		t.Fatal(err)
+	}
+	if len(last.Done) != 1 || last.Done[0].Version != "2026-05-20" || last.Done[0].Records != 1 {
+		t.Errorf("done = %+v", last.Done)
+	}
+	snap := st.Snapshot(ctx)
+	if snap.Stats.SNPedia != 1 {
+		t.Fatalf("stats = %+v", snap.Stats)
+	}
+	for _, f := range snap.Findings {
+		if f.Source == store.SourceSNPedia && (f.RSID != "rs334" || f.Summary != "sickle cell trait" || f.Magnitude != 3) {
+			t.Errorf("finding = %+v", f)
+		}
+	}
+	for _, pat := range []string{".download-*", ".snpedia-*"} {
+		if left, _ := filepath.Glob(filepath.Join(u.TempDir, pat)); len(left) != 0 {
+			t.Errorf("temporary files left: %v", left)
+		}
+	}
+}
+
+// A local copy may be gzipped or not.
+func TestSNPediaLocalFile(t *testing.T) {
+	u, _, st := setup(t)
+	dir := t.TempDir()
+	for name, data := range map[string][]byte{"cache.sqlite.gz": gzBytes(snpediaCache(t)), "cache.sqlite": snpediaCache(t)} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		u.URLs[catalog.SNPedia] = "http://127.0.0.1:1/unused"
+		if err := u.Run(context.Background(), Options{Sources: []string{catalog.SNPedia}, Files: map[string]string{catalog.SNPedia: path}}, nil); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if n := st.Snapshot(context.Background()).Stats.SNPedia; n != 1 {
+			t.Errorf("%s: findings = %d", name, n)
+		}
+	}
+	// A file that is not a SNPedia cache is rejected and the data stays.
+	bad := filepath.Join(dir, "bad.sqlite")
+	if err := os.WriteFile(bad, []byte("not a database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.Run(context.Background(), Options{Sources: []string{catalog.SNPedia}, Files: map[string]string{catalog.SNPedia: bad}}, nil); err == nil {
+		t.Error("want an error for a file that is not a cache")
+	}
+	if n := st.Snapshot(context.Background()).Stats.SNPedia; n != 1 {
+		t.Errorf("findings after a failed update = %d", n)
+	}
+}
+
+// rewrite sends every request to the test server, whatever its address.
+type rewrite struct{ to *url.URL }
+
+func (r rewrite) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.URL.Scheme, req.URL.Host = r.to.Scheme, r.to.Host
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// The download from the default address must match the pinned checksum.
+func TestSNPediaPinnedChecksum(t *testing.T) {
+	u, fake, st := setup(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/datasets/genomics-commons/snpedia/resolve/69a745401a0d63acb71fc759b9e79f6d5da79dd9/snpedia.sqlite.gz" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(fake.snpedia)
+	}))
+	defer srv.Close()
+	to, _ := url.Parse(srv.URL)
+	u.HTTP = &http.Client{Transport: rewrite{to}}
+	delete(u.URLs, catalog.SNPedia) // the default, pinned address
+	err := u.Run(context.Background(), Options{Sources: []string{catalog.SNPedia}}, nil)
+	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("err = %v", err)
+	}
+	if n := st.Snapshot(context.Background()).Stats.SNPedia; n != 0 {
+		t.Errorf("findings = %d", n)
 	}
 }

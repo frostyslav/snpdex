@@ -1,12 +1,13 @@
 // Package analysis compares a genome with the reference data and produces
 // findings: ClinVar variants the person carries, ClinPGx statements that
 // apply to the person's genotype, and GWAS Catalog associations whose risk
-// allele the person carries.
+// allele the person carries, and SNPedia ratings of the person's genotype.
 //
 // Chip files, ClinVar and ClinPGx all report alleles on the plus strand, so
 // their alleles are compared directly. The GWAS Catalog gives the risk allele
 // as each study reported it, which is occasionally the minus strand; see
-// gwasStrand for how that is detected and converted.
+// gwasStrand for how that is detected and converted. SNPedia names the strand
+// of each variant; see snpediaStrand.
 package analysis
 
 import (
@@ -20,6 +21,7 @@ import (
 	"github.com/frostyslav/snpdex/internal/clinvar"
 	"github.com/frostyslav/snpdex/internal/genome"
 	"github.com/frostyslav/snpdex/internal/gwas"
+	"github.com/frostyslav/snpdex/internal/snpedia"
 )
 
 // Source names, as used in findings and filters.
@@ -27,6 +29,7 @@ const (
 	SourceClinVar = "clinvar"
 	SourceClinPGx = "clinpgx"
 	SourceGWAS    = "gwas"
+	SourceSNPedia = "snpedia"
 )
 
 // RareAF is the allele frequency below which a variant counts as rare. Chip
@@ -41,7 +44,7 @@ type OtherGenotype struct {
 
 // Finding is one result shown to the user.
 type Finding struct {
-	ID         string `json:"id"` // "clinvar:15333", "clinpgx:1449309937" or "gwas:rs123-A-1f2e3d4c5b6a7980"
+	ID         string `json:"id"` // "clinvar:15333", "clinpgx:1449309937", "gwas:rs123-A-1f2e3d4c5b6a7980" or "snpedia:rs1801133-CT"
 	Source     string `json:"source"`
 	RSID       string `json:"rsid"`
 	Gene       string `json:"gene"`
@@ -95,6 +98,17 @@ type Finding struct {
 	Citation        string   `json:"citation,omitempty"`
 	StudyTitle      string   `json:"study_title,omitempty"`
 	PubMedID        string   `json:"pubmed_id,omitempty"`
+
+	// SNPedia. Magnitude is SNPedia's measure of importance and Repute is
+	// "Good" or "Bad". Strand is "as reported" or "converted" like for GWAS,
+	// and StrandBasis says how it was decided: "clinvar" (the alleles ClinVar
+	// lists), "orientation" (SNPedia's own orientation field) or "assumed"
+	// (SNPedia gives none). ReportedGenotype is the genotype as SNPedia writes
+	// it, set when the strand was converted.
+	Magnitude        float64 `json:"magnitude,omitempty"`
+	Repute           string  `json:"repute,omitempty"`
+	StrandBasis      string  `json:"strand_basis,omitempty"`
+	ReportedGenotype string  `json:"reported_genotype,omitempty"`
 
 	URL string `json:"url"`
 }
@@ -336,6 +350,7 @@ func BuildWith(g *genome.Genome, cv []clinvar.Record, pgx []clinpgx.Annotation, 
 		}
 		out = append(out, gwasFinding(call, a, string(allele), strand, copies, ref))
 	}
+	out = append(out, snpediaFindings(g, ref, byRS)...)
 	Sort(out, "importance", true)
 	return out, chk
 }
@@ -369,6 +384,137 @@ func gwasFinding(call genome.Call, a *gwas.Association, allele, strand string, c
 	if a.HasRiskAF {
 		af := a.RiskAF
 		f.RiskAlleleAF = &af
+	}
+	return f
+}
+
+// snpediaImportance ranks SNPedia ratings below every other source, by
+// magnitude. Magnitudes run from 0 to about 10; larger ones count as 10.
+func snpediaImportance(magnitude float64) float64 {
+	return 0.05 + 0.2*min(max(magnitude, 0), 10)/10
+}
+
+func subset(a, of map[byte]bool) bool {
+	for b := range a {
+		if !of[b] {
+			return false
+		}
+	}
+	return true
+}
+
+// Strand bases of a SNPedia rating.
+const (
+	basisClinVar     = "clinvar"
+	basisOrientation = "orientation"
+	basisAssumed     = "assumed"
+)
+
+// snpediaStrand decides whether the alleles SNPedia uses at one variant are
+// on the minus strand, so that they must be complemented to match a chip file.
+//
+// alleles are all the bases SNPedia's genotypes at the variant use. known are
+// the bases ClinVar lists there (plus strand); it is empty when ClinVar has no
+// record of the variant.
+//
+//   - When ClinVar's bases fit SNPedia's as written but not complemented, or
+//     the other way round, that decides. This overrides SNPedia's orientation
+//     field, which disagreed with ClinVar for about 6% of the ratings that
+//     snpdex keeps.
+//   - Otherwise SNPedia's orientation field decides: "minus" converts. This
+//     is all there is at A/T and C/G sites, where both strands use the same
+//     two bases, and at variants ClinVar does not list.
+//   - Without an orientation, the alleles are taken as written.
+func snpediaStrand(alleles, known map[byte]bool, orientation string) (minus bool, basis string) {
+	if len(known) > 0 {
+		comp := make(map[byte]bool, len(alleles))
+		for b := range alleles {
+			comp[complementBase(b)] = true
+		}
+		direct, converted := subset(alleles, known), subset(comp, known)
+		if direct != converted {
+			return converted, basisClinVar
+		}
+	}
+	switch orientation {
+	case snpedia.OrientationMinus:
+		return true, basisOrientation
+	case snpedia.OrientationPlus:
+		return false, basisOrientation
+	}
+	return false, basisAssumed
+}
+
+// snpediaFindings matches the person's calls with SNPedia's genotype ratings.
+// cvByRS holds the ClinVar records at the person's rsIDs.
+func snpediaFindings(g *genome.Genome, ref *Reference, cvByRS map[string][]*clinvar.Record) []Finding {
+	if ref == nil || len(ref.SNPedia) == 0 {
+		return nil
+	}
+	byRS := map[string][]*snpedia.Genotype{}
+	for i := range ref.SNPedia {
+		r := &ref.SNPedia[i]
+		byRS[r.RSID] = append(byRS[r.RSID], r)
+	}
+	var out []Finding
+	for rsid, rows := range byRS {
+		call, ok := g.Lookup(rsid)
+		if !ok || !callable(call) {
+			continue
+		}
+		alleles, known := map[byte]bool{}, map[byte]bool{}
+		for _, r := range rows {
+			alleles[r.A1[0]], alleles[r.A2[0]] = true, true
+		}
+		for _, r := range cvByRS[rsid] {
+			known[r.Ref[0]], known[r.Alt[0]] = true, true
+		}
+		minus, basis := snpediaStrand(alleles, known, rows[0].Orientation)
+		for _, r := range rows {
+			a1, a2 := r.A1[0], r.A2[0]
+			if minus {
+				a1, a2 = complementBase(a1), complementBase(a2)
+			}
+			// The same two bases, in either order.
+			if (call.A1 != a1 || call.A2 != a2) && (call.A1 != a2 || call.A2 != a1) {
+				continue
+			}
+			out = append(out, snpediaFinding(call, r, minus, basis))
+		}
+	}
+	return out
+}
+
+func snpediaFinding(call genome.Call, r *snpedia.Genotype, minus bool, basis string) Finding {
+	copies := 2
+	if call.A1 != call.A2 {
+		copies = 1
+	}
+	summary := r.Summary
+	if summary == "" {
+		summary = "Rated by SNPedia"
+	}
+	f := Finding{
+		ID:          "snpedia:" + r.RSID + "-" + r.A1 + r.A2,
+		Source:      SourceSNPedia,
+		RSID:        r.RSID,
+		Gene:        r.Gene,
+		Chromosome:  call.Chrom,
+		Position:    call.Pos,
+		Genotype:    call.Genotype(),
+		Importance:  snpediaImportance(r.Magnitude),
+		Label:       "Magnitude " + strconv.FormatFloat(r.Magnitude, 'f', -1, 64),
+		Summary:     summary,
+		Zygosity:    zygosity(copies, call.Chrom),
+		Magnitude:   r.Magnitude,
+		Repute:      r.Repute,
+		Strand:      strandAsReported,
+		StrandBasis: basis,
+		URL:         "https://www.snpedia.com/index.php/R" + r.RSID[1:],
+	}
+	if minus {
+		f.Strand = strandConverted
+		f.ReportedGenotype = r.A1 + "/" + r.A2
 	}
 	return f
 }
@@ -436,11 +582,11 @@ func clinvarFinding(call genome.Call, r *clinvar.Record, copies int, ref *Refere
 // rare variants removes rare ClinVar findings and leaves the rest.
 type Filter struct {
 	Query      string   // case-insensitive match on rsID, gene, summary, conditions, drugs
-	Source     string   // "clinvar", "clinpgx" or "gwas"
+	Source     string   // "clinvar", "clinpgx", "gwas" or "snpedia"
 	Classes    []string // ClinVar classes
 	Levels     []string // ClinPGx levels
 	MinStars   int      // ClinVar review stars
-	Zygosity   string   // "heterozygous" or "homozygous" (includes hemizygous); ClinVar and GWAS
+	Zygosity   string   // "heterozygous" or "homozygous" (includes hemizygous); ClinVar, GWAS and SNPedia
 	Chromosome string
 	HideRare   bool   // hide ClinVar findings of rare variants
 	Category   string // GWAS trait category
@@ -581,6 +727,7 @@ type Stats struct {
 	ClinVar    int     `json:"clinvar"`
 	ClinPGx    int     `json:"clinpgx"`
 	GWAS       int     `json:"gwas"`
+	SNPedia    int     `json:"snpedia"`
 	Attention  int     `json:"attention"` // pathogenic or likely pathogenic
 	Classes    []Count `json:"classes"`
 	Levels     []Count `json:"levels"`
@@ -615,8 +762,10 @@ func Summarize(fs []Finding, g *genome.Genome, chk Check) Stats {
 		case SourceClinPGx:
 			s.ClinPGx++
 			levels[fs[i].Level]++
-		default:
+		case SourceGWAS:
 			s.GWAS++
+		case SourceSNPedia:
+			s.SNPedia++
 		}
 	}
 	for _, c := range clinvar.Classes {

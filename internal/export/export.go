@@ -34,6 +34,8 @@ func sourceName(s string) string {
 		return "ClinPGx"
 	case analysis.SourceGWAS:
 		return "GWAS Catalog"
+	case analysis.SourceSNPedia:
+		return "SNPedia"
 	}
 	return "ClinVar"
 }
@@ -51,6 +53,10 @@ func row(f *analysis.Finding) []cell {
 	case analysis.SourceGWAS:
 		what = f.Summary
 		details = gwasDetails(f)
+		stars, rare = cell{}, cell{}
+	case analysis.SourceSNPedia:
+		what = f.Summary
+		details = snpediaDetails(f)
 		stars, rare = cell{}, cell{}
 	}
 	return []cell{
@@ -90,6 +96,30 @@ func gwasDetails(f *analysis.Finding) string {
 		out += "; category: " + strings.Join(f.TraitCategories, ", ")
 	}
 	return out
+}
+
+// snpediaDetails summarizes a SNPedia rating, for example
+// "magnitude 2.2, Bad; strand converted (SNPedia: C/T on the minus strand, from SNPedia's orientation)".
+// SNPedia text is CC BY-NC-SA 3.0.
+func snpediaDetails(f *analysis.Finding) string {
+	parts := []string{"magnitude " + strconv.FormatFloat(f.Magnitude, 'f', -1, 64)}
+	if f.Repute != "" {
+		parts = append(parts, f.Repute)
+	}
+	out := strings.Join(parts, ", ")
+	if f.Strand == "converted" {
+		out += "; strand converted (SNPedia writes " + f.ReportedGenotype + " on the minus strand; decided from " + basisText(f.StrandBasis) + ")"
+	} else if f.StrandBasis == "assumed" {
+		out += "; SNPedia gives no strand, plus strand assumed"
+	}
+	return out + "; source: SNPedia, CC BY-NC-SA 3.0"
+}
+
+func basisText(basis string) string {
+	if basis == "clinvar" {
+		return "ClinVar's alleles"
+	}
+	return "SNPedia's orientation"
 }
 
 // clinvarDetails gives the review status, then the inheritance and ClinGen's

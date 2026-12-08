@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -194,6 +195,13 @@ func describe(b *strings.Builder, f analysis.Finding) {
 			fmt.Fprintf(b, "Frequency of the risk allele in the study: %.3g\n", *f.RiskAlleleAF)
 		}
 		fmt.Fprintf(b, "Strongest study: %s (%s)\n", orUnknown(oneLine(f.StudyTitle, 200)), orUnknown(oneLine(f.Citation, 120)))
+		return
+	}
+	if f.Source == analysis.SourceSNPedia {
+		fmt.Fprintf(b, "Source: SNPedia, a community-written wiki; its rating is an opinion of volunteer editors, not a clinical classification\n")
+		fmt.Fprintf(b, "Rating of this genotype: %s; magnitude %s (0 is unimportant, about 10 is most important)\n",
+			orUnknown(oneLine(f.Repute, 10)), strconv.FormatFloat(f.Magnitude, 'f', -1, 64))
+		fmt.Fprintf(b, "SNPedia's summary: %s\n", oneLine(f.Summary, 400))
 		return
 	}
 	fmt.Fprintf(b, "Source: ClinVar, classification %q, review status %q (%d of 4 stars)\n", oneLine(f.Significance, 120), oneLine(f.ReviewStatus, 120), f.Stars)

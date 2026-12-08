@@ -40,6 +40,9 @@ uploaded.
   p-value, the effect size and the study. These findings rank below ClinVar and
   ClinPGx, ordered by p-value. A statistical link in a population is not a diagnosis, and one
   variant usually shifts the odds only a little.
+- **Genotype ratings (SNPedia, optional):** SNPedia's community-written rating of
+  your exact genotype, with its magnitude, good or bad, and a one-line summary.
+  These rank below every other source. See [SNPedia ratings and strand](#snpedia-ratings-and-strand).
 - Checks the chip against ClinVar: when too many of your calls have a base that
   ClinVar does not list at that position, it warns that the file may use
   another strand or build.
@@ -61,6 +64,7 @@ A catalogue is one downloadable data set. These are available:
 | GWAS trait categories | A category filter on the Traits tab, such as "Cancer" or "Lipid or lipoprotein measurement". It covers about 90% of associations; traits the file does not list have no category. | 20 MB | yes |
 | MedGen inheritance | Inheritance of each ClinVar condition. With it, one copy of a pathogenic variant of a recessive condition reads "most likely a carrier", and a dominant one "may be affected". When a variant's conditions list both modes, or the mode is X-linked, snpdex gives no verdict. | 18 MB | yes |
 | ClinGen gene-disease validity | ClinGen's verdict (definitive, disputed, ...) on the gene and condition behind a ClinVar finding. It also supplies the inheritance when MedGen has none. | 2 MB | no |
+| SNPedia genotype ratings | Trait and health ratings of your genotype from SNPedia: magnitude, good or bad, a summary. Community-written, not a clinical classification. Licensed CC BY-NC-SA 3.0, so not for commercial use. | 27 MB | no |
 Tick the catalogues in **Data** in the web interface. The choice is stored in
 the database and decides what the next update downloads, including
 `snpdex update`. Selecting an add-on selects the catalogue it needs, unless
@@ -108,6 +112,30 @@ homozygous result there can be wrong. About 6% of GWAS lead SNPs are such
 sites. Heterozygous calls at these sites are always right, because one copy
 of either base is one copy of the risk allele.
 
+## SNPedia ratings and strand
+SNPedia has no official data dump. snpdex downloads a third-party scrape of it
+(`genomics-commons/snpedia` on Hugging Face), pinned to one commit and checked
+against a SHA-256 checksum, so the file cannot change without a new snpdex
+release. `--snpedia-url` overrides the address, and then the checksum is not
+checked. `--snpedia-file` imports a local copy, gzipped or not.
+The scrape holds about 105,000 genotype pages. snpdex keeps the single-base
+genotypes with a magnitude above 0 whose page does not mention ClinVar or
+ClinGen, about 8,000 of them. Most of the others were written by a bot from
+ClinVar, which snpdex reads itself.
+SNPedia writes each genotype on the strand its `Orientation` field names. For
+variants on the minus strand the alleles must be complemented to match a chip
+file. snpdex decides this per variant:
+1. If ClinVar is downloaded and lists the variant, its alleles decide when
+   they fit SNPedia's alleles only as written or only complemented. This
+   overrides SNPedia's field. For the variants snpdex keeps that ClinVar also
+   lists on the minus strand, the field disagreed with ClinVar in about 6%.
+2. Otherwise SNPedia's `Orientation` decides. This covers variants ClinVar
+   does not list and A/T and C/G variants, where both strands use the same two
+   bases. There a wrong label cannot be detected, and the rating may belong to
+   the opposite genotype.
+3. With no orientation, the alleles are taken as written.
+Each finding says which of these decided, and marks "strand converted" when it
+complemented the alleles.
 ## Quick start
 
 ```sh
@@ -247,8 +275,8 @@ changes.
   rebinding attacks from web pages. Use `--allowed-host` to allow other names.
 - Cross-site requests that change state are rejected. A strict Content
   Security Policy is set, and the interface loads nothing from CDNs.
-- snpdex contacts only NCBI, ClinPGx, ClinGen and EMBL-EBI, to download public files, and your
-  Ollama server if you use the AI features. Nothing about your genome is sent
+- snpdex contacts only NCBI, ClinPGx, ClinGen and EMBL-EBI, to download public files, Hugging Face
+  if you select the SNPedia catalogue, and your Ollama server if you use the AI features. Nothing about your genome is sent
   to them. The interface says what is sent to Ollama.
 - Request logs record paths, never query strings, because searches can name
   genes.
@@ -279,6 +307,14 @@ snpdex contains no third-party data; it downloads it to your machine.
 - **ClinGen** data is released under
   [CC0](https://clinicalgenome.org/docs/terms-of-use/); attribution is
   requested.
+- **SNPedia** content is licensed
+  [CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/): give
+  credit to SNPedia, do not use it commercially, and share what you build from
+  it under the same licence. That includes exports that contain SNPedia text.
+  SNPedia is owned by MyHeritage and has its own
+  [terms of use](https://www.snpedia.com/index.php/SNPedia:Terms_of_Use).
+  snpdex downloads a third-party scrape, not SNPedia itself, so check that the
+  scrape is current and accurate for your purpose.
 - The GWAS trait category file comes from the same
   [FTP site](https://ftp.ebi.ac.uk/pub/databases/gwas/releases/latest/) and
   under the same terms as the catalog.
@@ -297,7 +333,8 @@ downloaded files:
 
 ```sh
 SNPDEX_CLINVAR_VCF=clinvar.vcf.gz SNPDEX_CLINPGX_ZIP=clinicalAnnotations.zip \
-SNPDEX_GWAS_ZIP=gwas-catalog-associations_ontology-annotated-full.zip go test ./...
+SNPDEX_GWAS_ZIP=gwas-catalog-associations_ontology-annotated-full.zip \
+SNPDEX_SNPEDIA_DB=snpedia.sqlite go test ./...
 ```
 
 | Package | Responsibility |
@@ -309,6 +346,7 @@ SNPDEX_GWAS_ZIP=gwas-catalog-associations_ontology-annotated-full.zip go test ./
 | `internal/efo` | Reading the GWAS trait categories |
 | `internal/medgen` | Reading MedGen inheritance modes |
 | `internal/clingen` | Reading ClinGen gene-disease validity |
+| `internal/snpedia` | Reading SNPedia genotype ratings |
 | `internal/catalog` | The list of catalogues, their sizes, licences and defaults |
 | `internal/store` | SQLite database and cached findings |
 | `internal/update` | Downloading and importing the reference data |

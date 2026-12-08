@@ -144,3 +144,19 @@ func TestClinVarDetailsIncludeInheritanceAndValidity(t *testing.T) {
 		t.Errorf("plain details = %q", got)
 	}
 }
+func TestSNPediaRow(t *testing.T) {
+	f := analysis.Finding{Source: analysis.SourceSNPedia, RSID: "rs1", Label: "Magnitude 2.2", Summary: "a summary", Magnitude: 2.2, Repute: "Bad",
+		Strand: "converted", StrandBasis: "clinvar", ReportedGenotype: "C/T", URL: "https://www.snpedia.com/index.php/Rs1"}
+	cells := row(&f)
+	if cells[0].text != "SNPedia" || cells[6].text != "Magnitude 2.2" || cells[8].text != "a summary" {
+		t.Errorf("row = %+v", cells)
+	}
+	want := "magnitude 2.2, Bad; strand converted (SNPedia writes C/T on the minus strand; decided from ClinVar's alleles); source: SNPedia, CC BY-NC-SA 3.0"
+	if got := snpediaDetails(&f); got != want {
+		t.Errorf("details = %q, want %q", got, want)
+	}
+	plain := analysis.Finding{Magnitude: 3, StrandBasis: "assumed", Strand: "as reported"}
+	if got := snpediaDetails(&plain); got != "magnitude 3; SNPedia gives no strand, plus strand assumed; source: SNPedia, CC BY-NC-SA 3.0" {
+		t.Errorf("plain details = %q", got)
+	}
+}

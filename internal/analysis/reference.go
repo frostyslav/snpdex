@@ -6,6 +6,7 @@ import (
 	"github.com/frostyslav/snpdex/internal/clingen"
 	"github.com/frostyslav/snpdex/internal/clinvar"
 	"github.com/frostyslav/snpdex/internal/medgen"
+	"github.com/frostyslav/snpdex/internal/snpedia"
 )
 
 // Reference holds the catalogues that add detail to findings. Each part is
@@ -18,6 +19,9 @@ type Reference struct {
 	Validity map[string]clingen.Curation
 	// Categories maps a GWAS trait, in lowercase, to its categories.
 	Categories map[string][]string
+	// SNPedia holds SNPedia's ratings of genotypes at the person's rsIDs. Unlike
+	// the other parts it produces findings of its own.
+	SNPedia []snpedia.Genotype
 }
 
 // Validity is ClinGen's verdict on a gene-disease pair behind a finding.

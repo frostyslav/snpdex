@@ -101,6 +101,7 @@
           <button type="button" role="tab" class="tab" data-source="clinvar" aria-selected="false">Health <small>ClinVar</small></button>
           <button type="button" role="tab" class="tab" data-source="clinpgx" aria-selected="false">Medicines <small>ClinPGx</small></button>
           <button type="button" role="tab" class="tab" data-source="gwas" aria-selected="false">Traits <small>GWAS Catalog</small></button>
+          <button type="button" role="tab" class="tab" id="tab-snpedia" data-source="snpedia" aria-selected="false" hidden>Ratings <small>SNPedia</small></button>
           <span class="tabs-fill"></span>
           <label class="sort">Sort
             <select id="sort">
@@ -138,7 +139,8 @@
           <a href="https://www.clinpgx.org/" rel="noopener noreferrer" target="_blank">ClinPGx</a> (CC BY-SA 4.0), and
           the <a href="https://www.ebi.ac.uk/gwas/" rel="noopener noreferrer" target="_blank">GWAS Catalog</a> (EMBL-EBI).
           Also, when downloaded: <a href="https://www.ncbi.nlm.nih.gov/medgen/" rel="noopener noreferrer" target="_blank">MedGen</a> inheritance (NCBI) and
-          <a href="https://clinicalgenome.org/" rel="noopener noreferrer" target="_blank">ClinGen</a> gene-disease validity (CC0).
+          <a href="https://clinicalgenome.org/" rel="noopener noreferrer" target="_blank">ClinGen</a> gene-disease validity (CC0) and
+          <a href="https://www.snpedia.com/" rel="noopener noreferrer" target="_blank">SNPedia</a> genotype ratings (CC BY-NC-SA 3.0, not for commercial use).
           Educational use only, not medical advice.</p>
       </footer>
     </main>
@@ -162,9 +164,9 @@
         <tr><td><kbd>/</kbd></td><td>Search</td></tr>
         <tr><td><kbd>j</kbd> <kbd>k</kbd></td><td>Next or previous finding</td></tr>
         <tr><td><kbd>Enter</kbd></td><td>Show or hide details</td></tr>
-        <tr><td><kbd>o</kbd></td><td>Open the finding in ClinVar, ClinPGx or the GWAS Catalog</td></tr>
+        <tr><td><kbd>o</kbd></td><td>Open the finding in ClinVar, ClinPGx, the GWAS Catalog or SNPedia</td></tr>
         <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>Previous or next page</td></tr>
-        <tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></td><td>All, health, medicines or traits tab</td></tr>
+        <tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd></td><td>All, health, medicines, traits or SNPedia tab</td></tr>
         <tr><td><kbd>x</kbd></td><td>Reset filters</td></tr>
         <tr><td><kbd>e</kbd></td><td>Export the current view as CSV</td></tr>
         <tr><td><kbd>a</kbd></td><td>Ask AI</td></tr>

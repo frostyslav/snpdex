@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -221,9 +222,14 @@ func reorder(args []string) []string {
 // needsValue lists the flags that take a value, across all commands.
 func needsValue(name string) bool {
 	switch name {
-	case "data-dir", "o", "addr", "ollama-url", "max-upload-mb", "log-level", "allowed-host", "top",
-		"clinvar-url", "clinpgx-url", "gwas-url", "clinvar-file", "clinpgx-file", "gwas-file", "only":
+	case "data-dir", "o", "addr", "ollama-url", "max-upload-mb", "log-level", "allowed-host", "top", "only":
 		return true
+	}
+	// The --<id>-url and --<id>-file flag of every catalogue.
+	for _, c := range catalog.All {
+		if name == c.ID+"-url" || name == c.ID+"-file" {
+			return true
+		}
 	}
 	return false
 }
@@ -373,7 +379,11 @@ func cmdStats(args []string, stdout, stderr io.Writer) error {
 	for _, src := range snap.Sources {
 		fmt.Fprintf(stdout, "Source:    %s %s, %d records\n", src.Name, src.Version, src.Records)
 	}
-	fmt.Fprintf(stdout, "Findings:  %d (%d ClinVar, %d ClinPGx, %d GWAS Catalog); %d pathogenic or likely pathogenic\n", s.Findings, s.ClinVar, s.ClinPGx, s.GWAS, s.Attention)
+	counts := fmt.Sprintf("%d ClinVar, %d ClinPGx, %d GWAS Catalog", s.ClinVar, s.ClinPGx, s.GWAS)
+	if s.SNPedia > 0 {
+		counts += fmt.Sprintf(", %d SNPedia", s.SNPedia)
+	}
+	fmt.Fprintf(stdout, "Findings:  %d (%s); %d pathogenic or likely pathogenic\n", s.Findings, counts, s.Attention)
 	if s.Check.Checked > 0 {
 		fmt.Fprintf(stdout, "Alleles:   %d of %d ClinVar sites have a base that ClinVar does not list\n", s.Check.Mismatches, s.Check.Checked)
 	}
@@ -394,6 +404,9 @@ func cmdStats(args []string, stdout, stderr io.Writer) error {
 		}
 		if f.Source == analysis.SourceGWAS {
 			details = f.Summary + " (p=" + f.PValue + ")"
+		}
+		if f.Source == analysis.SourceSNPedia {
+			details = f.Summary + " (magnitude " + strconv.FormatFloat(f.Magnitude, 'f', -1, 64) + ")"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", f.Source, f.RSID, clip(f.Gene, 14), f.Genotype, f.Label, clip(details, 70))
 	}

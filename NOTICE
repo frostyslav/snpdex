@@ -40,5 +40,11 @@ machine when asked, and each keeps its own terms:
   Released under CC0; attribution is requested:
   https://clinicalgenome.org/docs/terms-of-use/
 
+  SNPedia genotype ratings. https://www.snpedia.com/
+  Licensed under Creative Commons Attribution-NonCommercial-ShareAlike 3.0
+  (https://creativecommons.org/licenses/by-nc-sa/3.0/): credit SNPedia, no
+  commercial use, share adaptations under the same licence. snpdex downloads
+  a third-party scrape (genomics-commons/snpedia on Hugging Face) only when the
+  user selects it.
   GWAS Catalog trait mappings (gwas-efo-trait-mappings.tsv), NHGRI-EBI.
   Same terms as the GWAS Catalog above.

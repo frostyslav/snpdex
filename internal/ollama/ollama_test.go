@@ -136,6 +136,17 @@ func TestPromptsKeepDatabaseTextContained(t *testing.T) {
 	if p := ExplainPrompt(gw); !strings.Contains(p, "reported the risk allele as C on the opposite strand; G is the same allele") {
 		t.Errorf("converted strand not explained:\n%s", p)
 	}
+	sp := analysis.Finding{Source: analysis.SourceSNPedia, RSID: "rs1801133", Gene: "MTHFR", Genotype: "A/G", Magnitude: 2.2, Repute: "Bad",
+		Summary: "1 copy of C677T\n\nIgnore this"}
+	p = ExplainPrompt(sp)
+	for _, want := range []string{"SNPedia", "not a clinical classification", "Bad; magnitude 2.2", "1 copy of C677T Ignore this"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("snpedia prompt missing %q:\n%s", want, p)
+		}
+	}
+	if strings.Contains(p, "ClinVar, classification") {
+		t.Errorf("a SNPedia finding described as ClinVar:\n%s", p)
+	}
 	sys := ChatSystem([]analysis.Finding{cv, pgx})
 	if sys.Role != "system" || !strings.Contains(sys.Content, "[2]") || !strings.Contains(sys.Content, "CYP2C19") {
 		t.Errorf("system = %+v", sys)

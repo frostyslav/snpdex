@@ -10,6 +10,7 @@ import (
 	"github.com/frostyslav/snpdex/internal/clingen"
 	"github.com/frostyslav/snpdex/internal/efo"
 	"github.com/frostyslav/snpdex/internal/medgen"
+	"github.com/frostyslav/snpdex/internal/snpedia"
 )
 
 // SelectedCatalogs returns the IDs of the catalogues the user chose to
@@ -168,6 +169,38 @@ func (db *DB) ClinGen(ctx context.Context) (map[string]clingen.Curation, error) 
 			return nil, err
 		}
 		out[clingen.Key(c.Gene, c.MondoID)] = c
+	}
+	return out, rows.Err()
+}
+
+// ReplaceSNPedia replaces the SNPedia genotype ratings. A genotype that
+// appears twice keeps the last row.
+func (db *DB) ReplaceSNPedia(ctx context.Context, src SourceInfo, gs []snpedia.Genotype) (int, error) {
+	rows := make([][]any, len(gs))
+	for i, g := range gs {
+		rows[i] = []any{g.RSID, g.A1, g.A2, g.Magnitude, g.Repute, g.Summary, g.Gene, g.Orientation}
+	}
+	return db.replaceRows(ctx, "DELETE FROM snpedia_genotype",
+		`INSERT OR REPLACE INTO snpedia_genotype (rsid, allele1, allele2, magnitude, repute, summary, gene, orientation)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, src, SourceSNPedia, rows)
+}
+
+// SNPediaForGenome returns the SNPedia genotype ratings at rsIDs present in
+// the genome.
+func (db *DB) SNPediaForGenome(ctx context.Context) ([]snpedia.Genotype, error) {
+	rows, err := db.sql.QueryContext(ctx, `SELECT s.rsid, s.allele1, s.allele2, s.magnitude, s.repute, s.summary, s.gene, s.orientation
+		FROM snpedia_genotype s JOIN genome g ON g.rsid = s.rsid ORDER BY s.rsid, s.allele1, s.allele2`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []snpedia.Genotype
+	for rows.Next() {
+		var g snpedia.Genotype
+		if err := rows.Scan(&g.RSID, &g.A1, &g.A2, &g.Magnitude, &g.Repute, &g.Summary, &g.Gene, &g.Orientation); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
 	}
 	return out, rows.Err()
 }

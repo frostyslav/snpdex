@@ -112,10 +112,10 @@ func parseQuery(v url.Values) (query, error) {
 	f.Classes = v["class"]
 	f.Levels = v["level"]
 	switch src := v.Get("source"); src {
-	case "", analysis.SourceClinVar, analysis.SourceClinPGx, analysis.SourceGWAS:
+	case "", analysis.SourceClinVar, analysis.SourceClinPGx, analysis.SourceGWAS, analysis.SourceSNPedia:
 		f.Source = src
 	default:
-		return q, errors.New("source must be clinvar, clinpgx or gwas")
+		return q, errors.New("source must be clinvar, clinpgx, gwas or snpedia")
 	}
 	switch z := v.Get("zygosity"); z {
 	case "", "heterozygous", "homozygous":

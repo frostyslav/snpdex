@@ -44,3 +44,18 @@ func TestNormalizeAndRequires(t *testing.T) {
 		t.Errorf("a downloaded partner is enough: %v", err)
 	}
 }
+
+// The SNPedia download is a third-party file: it must name one commit and
+// have a checksum, and it must stay off until the user selects it.
+func TestSNPediaIsPinnedAndOptional(t *testing.T) {
+	c, ok := ByID(SNPedia)
+	if !ok || c.Default || len(c.Requires) != 0 || c.URL != SNPediaURL {
+		t.Fatalf("catalogue = %+v, %v", c, ok)
+	}
+	if !strings.Contains(SNPediaURL, "/resolve/") || strings.Contains(SNPediaURL, "/resolve/main/") {
+		t.Errorf("the URL must name a commit, not a branch: %s", SNPediaURL)
+	}
+	if len(SNPediaSHA256) != 64 {
+		t.Errorf("checksum = %q", SNPediaSHA256)
+	}
+}

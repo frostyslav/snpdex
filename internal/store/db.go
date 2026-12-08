@@ -140,6 +140,21 @@ CREATE TABLE clingen_validity (
 	PRIMARY KEY (gene, mondo)
 ) WITHOUT ROWID;
 `,
+	// 3: SNPedia genotype ratings. allele1 and allele2 are as SNPedia writes
+	// them, sorted, on the strand named by orientation.
+	`
+CREATE TABLE snpedia_genotype (
+	rsid        TEXT NOT NULL,
+	allele1     TEXT NOT NULL,
+	allele2     TEXT NOT NULL,
+	magnitude   REAL NOT NULL,
+	repute      TEXT NOT NULL, -- Good, Bad or empty
+	summary     TEXT NOT NULL,
+	gene        TEXT NOT NULL,
+	orientation TEXT NOT NULL, -- plus, minus or empty
+	PRIMARY KEY (rsid, allele1, allele2)
+) WITHOUT ROWID;
+`,
 }
 
 // schemaVersion is stored in PRAGMA user_version.
@@ -153,6 +168,7 @@ const (
 	SourceEFO     = catalog.EFO
 	SourceMedGen  = catalog.MedGen
 	SourceClinGen = catalog.ClinGen
+	SourceSNPedia = catalog.SNPedia
 )
 
 // SourceInfo describes one imported reference data set.
